@@ -21,6 +21,8 @@ cat > "$CONTENTS/Info.plist" << 'PLIST'
     <string>RAW HDR Viewer</string>
     <key>CFBundleExecutable</key>
     <string>RawHDRViewer</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.hendrix.RawHDRViewer</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -60,6 +62,10 @@ cat > "$CONTENTS/Info.plist" << 'PLIST'
 </dict>
 </plist>
 PLIST
+
+if [[ -f "$PROJECT_DIR/Resources/AppIcon.icns" ]]; then
+    cp "$PROJECT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+fi
 
 echo "Compiling RawHDRViewer (-O release optimization for Apple Silicon M4)..."
 swiftc -O \
