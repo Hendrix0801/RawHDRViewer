@@ -3,7 +3,7 @@ import Metal
 import QuartzCore
 import simd
 
-struct CanvasHUDState {
+struct CanvasHUDState: Equatable {
     var hasPhoto: Bool
     var fileName: String
     var pixelWidth: Int
@@ -52,6 +52,10 @@ final class InteractiveMetalCanvasView: NSView {
     // MARK: - Gesture & 120Hz Physics State
     private var displayLink: CADisplayLink?
     private var lastFrameTimestamp: CFTimeInterval = 0
+    // 手势回调只改相机，真正提交 GPU 放到 DisplayLink，避免主线程堵在 nextDrawable。
+    private var needsRedraw: Bool = false
+    private var needsHUDRefresh: Bool = false
+    private var lastPublishedHUDState: CanvasHUDState?
 
     // 1) Trackpad Pinch-to-Zoom
     private var isPinching: Bool = false
@@ -215,8 +219,9 @@ final class InteractiveMetalCanvasView: NSView {
         if !isPinching {
             offset = clampedOffset(for: offset, atZoom: zoom)
         }
+        // 窗口尺寸变化必须立刻出帧，否则拉伸过程中会露黑边。
         renderSingleFrame()
-        notifyHUD()
+        notifyHUD(force: true)
     }
 
     private func syncDrawableSize() {
@@ -250,6 +255,24 @@ final class InteractiveMetalCanvasView: NSView {
             lastFrameTimestamp = CACurrentMediaTime()
             link.isPaused = false
         }
+    }
+
+    // 交互路径统一走这里：合并同一帧里的多次手势事件，等下一次 vsync 再画。
+    private func requestInteractiveFrame(updateHUD: Bool = false) {
+        needsRedraw = true
+        if updateHUD {
+            needsHUDRefresh = true
+        }
+        if displayLink == nil {
+            renderSingleFrame()
+            if updateHUD {
+                notifyHUD()
+            }
+            needsRedraw = false
+            needsHUDRefresh = false
+            return
+        }
+        wakeDisplayLink()
     }
 
     @objc private func screenParametersChanged() {
@@ -291,8 +314,8 @@ final class InteractiveMetalCanvasView: NSView {
 
         // Keep polling live NSScreen.maximumExtendedDynamicRangeColorComponentValue during the ~2.2s XDR hardware ramp
         hdrRampHoldTimer = 2.6
-        wakeDisplayLink()
-        notifyHUD()
+        requestInteractiveFrame(updateHUD: true)
+        notifyHUD(force: true)
     }
 
     func toggleHDRMode() {
@@ -304,8 +327,8 @@ final class InteractiveMetalCanvasView: NSView {
         }
         hdrMixTarget = hdrEnabled ? 1.0 : 0.0
         hdrRampHoldTimer = max(hdrRampHoldTimer, 2.4)
-        wakeDisplayLink()
-        notifyHUD()
+        requestInteractiveFrame(updateHUD: true)
+        notifyHUD(force: true)
     }
 
     func zoomToFitAnimated() {
@@ -474,8 +497,7 @@ final class InteractiveMetalCanvasView: NSView {
             offset = focal - (focal - offset) * (newZoom / zoom)
             zoom = newZoom
 
-            renderSingleFrame()
-            notifyHUD()
+            requestInteractiveFrame(updateHUD: true)
         }
 
         if event.phase == .ended || event.phase == .cancelled {
@@ -512,8 +534,7 @@ final class InteractiveMetalCanvasView: NSView {
                 }
                 zoom = newZoom
                 offset = nextOffset
-                renderSingleFrame()
-                notifyHUD()
+                requestInteractiveFrame(updateHUD: true)
             } else {
                 let rawDeltaY = Double(event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY)
                 if abs(rawDeltaY) < 1e-5 { return }
@@ -555,7 +576,7 @@ final class InteractiveMetalCanvasView: NSView {
             if event.momentumPhase == [] {
                 offset.x += dx
                 offset.y += dy
-                renderSingleFrame()
+                requestInteractiveFrame()
             }
             return
         }
@@ -570,7 +591,7 @@ final class InteractiveMetalCanvasView: NSView {
 
             if event.phase == .began || event.phase == .changed {
                 offset = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
-                renderSingleFrame()
+                requestInteractiveFrame()
             } else if event.momentumPhase == .began || event.momentumPhase == .changed {
                 let next = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
                 offset = next
@@ -580,7 +601,7 @@ final class InteractiveMetalCanvasView: NSView {
                     snapBackIfNeeded()
                     return
                 }
-                renderSingleFrame()
+                requestInteractiveFrame()
             }
 
             if event.phase == .ended || event.phase == .cancelled {
@@ -597,7 +618,7 @@ final class InteractiveMetalCanvasView: NSView {
             let scale = event.hasPreciseScrollingDeltas ? 1.0 : 28.0
             let delta = SIMD2<Double>(dx * scale, dy * scale)
             offset = clampedOffset(for: offset + delta, atZoom: zoom)
-            renderSingleFrame()
+            requestInteractiveFrame()
         }
     }
 
@@ -646,7 +667,7 @@ final class InteractiveMetalCanvasView: NSView {
         lastDragTimestamp = event.timestamp
 
         offset = applyPanDeltaWithRubberBand(delta, to: offset, atZoom: zoom)
-        renderSingleFrame()
+        requestInteractiveFrame()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -742,10 +763,12 @@ final class InteractiveMetalCanvasView: NSView {
         if dt <= 0 || dt > 0.1 { dt = 1.0 / 120.0 }
 
         var keepAlive = false
+        var shouldRender = needsRedraw
 
         if imageOpacity < 0.999 {
             imageOpacity = min(1.0, imageOpacity + Float(dt * 9.0))
             keepAlive = true
+            shouldRender = true
         } else {
             imageOpacity = 1.0
         }
@@ -754,6 +777,7 @@ final class InteractiveMetalCanvasView: NSView {
             let alpha = Float(1.0 - exp(-8.0 * dt))
             hdrMixCurrent += (hdrMixTarget - hdrMixCurrent) * alpha
             keepAlive = true
+            shouldRender = true
         } else {
             hdrMixCurrent = hdrMixTarget
             if !hdrEnabled {
@@ -765,6 +789,8 @@ final class InteractiveMetalCanvasView: NSView {
         if hdrRampHoldTimer > 0 {
             hdrRampHoldTimer -= dt
             keepAlive = true
+            // XDR 背光爬升期间只刷新 HUD 读数，不必每帧重画已经稳定的照片。
+            needsHUDRefresh = true
         }
 
         if wheelZoomActive {
@@ -779,6 +805,8 @@ final class InteractiveMetalCanvasView: NSView {
                 zoom = nextZoom
                 offset = nextOffset
                 wheelZoomActive = false
+                shouldRender = true
+                needsHUDRefresh = true
             } else {
                 let alpha = 1.0 - exp(-24.0 * dt)
                 let nextZoom = exp(currentLog + diff * alpha)
@@ -787,6 +815,8 @@ final class InteractiveMetalCanvasView: NSView {
                 zoom = nextZoom
                 offset = nextOffset
                 keepAlive = true
+                shouldRender = true
+                needsHUDRefresh = true
             }
         }
 
@@ -816,8 +846,12 @@ final class InteractiveMetalCanvasView: NSView {
                 springLogZoomVelocity = 0.0
                 springOffsetVelocity = .zero
                 springActive = false
+                shouldRender = true
+                needsHUDRefresh = true
             } else {
                 keepAlive = true
+                shouldRender = true
+                needsHUDRefresh = true
             }
         }
 
@@ -841,10 +875,17 @@ final class InteractiveMetalCanvasView: NSView {
             } else {
                 keepAlive = true
             }
+            shouldRender = true
         }
 
-        renderSingleFrame()
-        notifyHUD()
+        if shouldRender {
+            renderSingleFrame()
+            needsRedraw = false
+        }
+        if needsHUDRefresh {
+            notifyHUD()
+            needsHUDRefresh = false
+        }
 
         if !keepAlive && !isPinching && !isMouseDragging && !isTrackpadPanning {
             link.isPaused = true
@@ -911,7 +952,7 @@ final class InteractiveMetalCanvasView: NSView {
         cmdBuf.commit()
     }
 
-    private func notifyHUD() {
+    private func notifyHUD(force: Bool = false) {
         let liveEDR = Float(window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
         let state = CanvasHUDState(
             hasPhoto: currentTexture != nil,
@@ -922,10 +963,15 @@ final class InteractiveMetalCanvasView: NSView {
             isRAW: isRAWPhoto,
             hdrEnabled: hdrEnabled,
             peakHDR: peakHDRLuminance,
-            screenEDR: liveEDR,
+            // HUD 只显示一位小数，量化后再比较，避免 EDR 微抖触发整栏重绘。
+            screenEDR: (liveEDR * 10.0).rounded() / 10.0,
             zoomRelativeToFit: zoom,
             zoomRelativeToNativePixel: zoom / max(1e-6, nativePixelZoom)
         )
+        if !force, lastPublishedHUDState == state {
+            return
+        }
+        lastPublishedHUDState = state
         onHUDUpdate?(state)
     }
 }
