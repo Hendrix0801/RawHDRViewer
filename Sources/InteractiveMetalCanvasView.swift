@@ -29,6 +29,10 @@ final class InteractiveMetalCanvasView: NSView {
 
     // MARK: - Photo State (Strictly 1 active texture in VRAM at a time)
     private var currentTexture: MTLTexture?
+    private var displayTexture: MTLTexture?
+    private var fullTexture: MTLTexture?
+    private var currentTextureIsFullPixel: Bool = false
+    private var fullPixelRequestInFlight: Bool = false
     private var imageWidth: Double = 1.0
     private var imageHeight: Double = 1.0
     private var currentFileName: String = ""
@@ -89,6 +93,8 @@ final class InteractiveMetalCanvasView: NSView {
     var onHUDUpdate: ((CanvasHUDState) -> Void)?
     var onNavigateDelta: ((Int) -> Void)?
     var onOpenInCameraRaw: (() -> Void)?
+    var onNeedsFullPixel: (() -> Void)?
+    var onReleaseFullPixel: (() -> Void)?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -139,7 +145,8 @@ final class InteractiveMetalCanvasView: NSView {
         layer.wantsExtendedDynamicRangeContent = false
         layer.isOpaque = true
         layer.framebufferOnly = true
-        layer.maximumDrawableCount = 3
+        // 双缓冲足够跟上 120Hz；少一张 float16 drawable 就能省下一整屏显存。
+        layer.maximumDrawableCount = 2
         layer.presentsWithTransaction = false
         self.metalLayer = layer
         return layer
@@ -284,7 +291,23 @@ final class InteractiveMetalCanvasView: NSView {
     func displayLoadedPhoto(_ photo: LoadedPhoto, preserveCameraIfSameURL: Bool) {
         let isUpgradeFromPreview = preserveCameraIfSameURL && (currentFileName == photo.url.lastPathComponent) && currentTexture != nil
 
-        currentTexture = photo.texture
+        let wasPreview = isPreviewDecoding
+        if photo.isFullPixel {
+            fullTexture = photo.texture
+            currentTexture = photo.texture
+            currentTextureIsFullPixel = true
+            fullPixelRequestInFlight = false
+        } else {
+            if !photo.isPreview {
+                displayTexture = photo.texture
+            }
+            currentTexture = photo.texture
+            currentTextureIsFullPixel = false
+            if !preserveCameraIfSameURL {
+                fullTexture = nil
+                fullPixelRequestInFlight = false
+            }
+        }
         imageWidth = Double(max(1, photo.pixelWidth))
         imageHeight = Double(max(1, photo.pixelHeight))
         currentFileName = photo.url.lastPathComponent
@@ -305,8 +328,8 @@ final class InteractiveMetalCanvasView: NSView {
             hdrMixTarget = hdrEnabled ? 1.0 : 0.0
         } else {
             imageOpacity = 1.0
-            if hdrEnabled {
-                // Smoothly bloom from SDR preview into full XDR highlights as full-pixel RAW texture swaps in
+            // 只有从嵌入预览切到 HDR 时才做高光渐入；显示分辨率升级到全像素时保持当前曝光。
+            if wasPreview && hdrEnabled {
                 hdrMixCurrent = 0.15
                 hdrMixTarget = 1.0
             }
@@ -316,6 +339,11 @@ final class InteractiveMetalCanvasView: NSView {
         hdrRampHoldTimer = 2.6
         requestInteractiveFrame(updateHUD: true)
         notifyHUD(force: true)
+        maybeRequestFullPixel()
+    }
+
+    func fullPixelRequestDidFail() {
+        fullPixelRequestInFlight = false
     }
 
     func toggleHDRMode() {
@@ -882,6 +910,11 @@ final class InteractiveMetalCanvasView: NSView {
             renderSingleFrame()
             needsRedraw = false
         }
+        maybeRequestFullPixel()
+        if needsRedraw {
+            renderSingleFrame()
+            needsRedraw = false
+        }
         if needsHUDRefresh {
             notifyHUD()
             needsHUDRefresh = false
@@ -950,6 +983,29 @@ final class InteractiveMetalCanvasView: NSView {
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
+    }
+
+    private func maybeRequestFullPixel() {
+        guard currentTexture != nil, !isPreviewDecoding else { return }
+        let screenPixelsPerImagePixel = fitScale * zoom * backingScale
+        if currentTextureIsFullPixel {
+            // 缩回适应窗口后丢掉全像素纹理，常驻内存回到显示分辨率。
+            if screenPixelsPerImagePixel < 0.45, displayTexture != nil {
+                currentTexture = displayTexture
+                currentTextureIsFullPixel = false
+                fullTexture = nil
+                fullPixelRequestInFlight = false
+                needsRedraw = true
+                onReleaseFullPixel?()
+            }
+            return
+        }
+        guard !fullPixelRequestInFlight else { return }
+        // 屏幕像素密度接近原图像素时再解全图，适应窗口阶段继续用显示分辨率纹理。
+        if screenPixelsPerImagePixel >= 0.72 {
+            fullPixelRequestInFlight = true
+            onNeedsFullPixel?()
+        }
     }
 
     private func notifyHUD(force: Bool = false) {

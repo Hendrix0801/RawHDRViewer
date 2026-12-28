@@ -254,6 +254,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         canvasView.onOpenInCameraRaw = { [weak self] in
             self?.openCurrentInCameraRaw(nil)
         }
+        canvasView.onNeedsFullPixel = { [weak self] in
+            self?.loadFullPixelForCurrentPhoto()
+        }
+        canvasView.onReleaseFullPixel = { [weak self] in
+            guard let self = self, let url = self.currentPhotoURL else { return }
+            self.loader.releaseFullPixel(for: url)
+        }
 
         window.contentView = canvasView
         setupEmptyStateOverlay(in: canvasView)
@@ -782,6 +789,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         )
+    }
+
+    private func loadFullPixelForCurrentPhoto() {
+        guard let url = currentPhotoURL else { return }
+        loader.requestFullPixel(url: url) { [weak self] result in
+            Task { @MainActor in
+                guard let self = self, self.currentPhotoURL == url else { return }
+                switch result {
+                case .success(let fullPhoto):
+                    self.canvasView.displayLoadedPhoto(fullPhoto, preserveCameraIfSameURL: true)
+                case .failure:
+                    // 全像素失败时继续显示当前分辨率，并允许下次放大再试。
+                    self.canvasView.fullPixelRequestDidFail()
+                }
+            }
+        }
     }
 
     // MARK: - Photoshop Camera Raw Quick Jump

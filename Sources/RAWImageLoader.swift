@@ -11,6 +11,7 @@ struct LoadedPhoto: @unchecked Sendable {
     let pixelWidth: Int
     let pixelHeight: Int
     let isPreview: Bool
+    let isFullPixel: Bool
     let isRAW: Bool
     let peakLinearLuminance: Float
     let targetContentHeadroom: Float
@@ -49,6 +50,7 @@ final class RAWImageLoader: @unchecked Sendable {
     // Strictly bounded 2-slot full-pixel HDR texture cache (current + 1 prefetched neighbor)
     // Keeps RAM flat even when flipping through thousands of Sony .ARW photos!
     private var fullPixelCache: [URL: LoadedPhoto] = [:]
+    private var displayPixelCache: [URL: LoadedPhoto] = [:]
 
     static let rawExtensions: Set<String> = [
         "arw", "srf", "sr2", "dng", "cr2", "cr3", "nef", "nrw",
@@ -58,6 +60,9 @@ final class RAWImageLoader: @unchecked Sendable {
     static let fallbackImageExtensions: Set<String> = [
         "hif", "heic", "heif", "avif", "jpg", "jpeg", "png", "tif", "tiff", "exr", "webp"
     ]
+
+    // 适应窗口时最长边先解到 4096，足够覆盖 Retina 全屏；真正 1:1 再拉传感器全像素。
+    static let displayMaxPixelSize = 4096
 
     static func scanFolderForPhotos(folderURL: URL) -> (urls: [URL], rawOnly: Bool) {
         let fm = FileManager.default
@@ -119,14 +124,17 @@ final class RAWImageLoader: @unchecked Sendable {
     func cachedFullPixel(for url: URL) -> LoadedPhoto? {
         lock.lock()
         defer { lock.unlock() }
-        return fullPixelCache[url]
+        return displayPixelCache[url]
     }
 
     private func storeCachedPhoto(_ photo: LoadedPhoto, keeping allowedURLs: Set<URL>) {
         lock.lock()
         defer { lock.unlock() }
-        fullPixelCache[photo.url] = photo
-        // Strictly evict anything outside current + immediate prefetch neighbor
+        displayPixelCache[photo.url] = photo
+        // 显示分辨率缓存只留当前张和预取邻张；全像素不进这个缓存。
+        for key in Array(displayPixelCache.keys) where !allowedURLs.contains(key) {
+            displayPixelCache.removeValue(forKey: key)
+        }
         for key in Array(fullPixelCache.keys) where !allowedURLs.contains(key) {
             fullPixelCache.removeValue(forKey: key)
         }
@@ -135,9 +143,18 @@ final class RAWImageLoader: @unchecked Sendable {
     func pruneCache(keeping allowedURLs: Set<URL>) {
         lock.lock()
         defer { lock.unlock() }
+        for key in Array(displayPixelCache.keys) where !allowedURLs.contains(key) {
+            displayPixelCache.removeValue(forKey: key)
+        }
         for key in Array(fullPixelCache.keys) where !allowedURLs.contains(key) {
             fullPixelCache.removeValue(forKey: key)
         }
+    }
+
+    func releaseFullPixel(for url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        fullPixelCache.removeValue(forKey: url)
     }
 
     func cancelPrefetch() {
@@ -148,7 +165,7 @@ final class RAWImageLoader: @unchecked Sendable {
 
     func prefetchFullPixel(url: URL, keepingWith currentURL: URL) {
         lock.lock()
-        if fullPixelCache[url] != nil {
+        if displayPixelCache[url] != nil {
             lock.unlock()
             return
         }
@@ -169,14 +186,15 @@ final class RAWImageLoader: @unchecked Sendable {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-            let (_, _, cameraModel) = self.readMetadata(url: url)
+            let (metaWidth, metaHeight, cameraModel) = self.readMetadata(url: url)
             let start = CFAbsoluteTimeGetCurrent()
             let rawFilter = looksLikeRAW ? CIRAWFilter(imageURL: url) : nil
+            let scaleFactor = self.displayScaleFactor(width: metaWidth, height: metaHeight)
             guard let (fullCI, isRAWDecoded, reportedHeadroom) = try? self.buildFullPixelHDRCIImage(
                 url: url,
                 preferRAW: looksLikeRAW,
                 rawFilter: rawFilter,
-                scaleFactor: 1.0
+                scaleFactor: scaleFactor
             ) else { return }
 
             self.lock.lock()
@@ -208,9 +226,10 @@ final class RAWImageLoader: @unchecked Sendable {
             let photo = LoadedPhoto(
                 url: url,
                 texture: rendered.texture,
-                pixelWidth: rendered.width,
-                pixelHeight: rendered.height,
+                pixelWidth: metaWidth > 0 ? metaWidth : rendered.width,
+                pixelHeight: metaHeight > 0 ? metaHeight : rendered.height,
                 isPreview: false,
+                isFullPixel: scaleFactor >= 0.999,
                 isRAW: isRAWDecoded,
                 peakLinearLuminance: max(measuredPeak, reportedHeadroom),
                 targetContentHeadroom: effectiveHeadroom,
@@ -220,10 +239,10 @@ final class RAWImageLoader: @unchecked Sendable {
 
             self.lock.lock()
             if self.prefetchGeneration == pGen && self.currentGeneration == activeMainGen {
-                self.fullPixelCache[url] = photo
+                self.displayPixelCache[url] = photo
                 let keep: Set<URL> = [currentURL, url]
-                for key in Array(self.fullPixelCache.keys) where !keep.contains(key) {
-                    self.fullPixelCache.removeValue(forKey: key)
+                for key in Array(self.displayPixelCache.keys) where !keep.contains(key) {
+                    self.displayPixelCache.removeValue(forKey: key)
                 }
             }
             self.lock.unlock()
@@ -281,6 +300,7 @@ final class RAWImageLoader: @unchecked Sendable {
                         pixelWidth: useMetaSize ? metaWidth : previewTex.width,
                         pixelHeight: useMetaSize ? metaHeight : previewTex.height,
                         isPreview: true,
+                        isFullPixel: false,
                         isRAW: true,
                         peakLinearLuminance: 1.0,
                         targetContentHeadroom: 4.93, // Pre-warm XDR Mini-LED backlight immediately while full RAW decodes!
@@ -295,14 +315,15 @@ final class RAWImageLoader: @unchecked Sendable {
 
             guard self.isCurrent(gen) else { return }
 
-            // STAGE 2: 100% Full-Pixel Native HDR Decode (Extended Dynamic Range Float16)
+            // STAGE 2: 先解显示分辨率 HDR。24MP 全图留给接近 1:1 的时候再拉。
             let fullStart = CFAbsoluteTimeGetCurrent()
+            let scaleFactor = self.displayScaleFactor(width: metaWidth, height: metaHeight)
             do {
                 let (fullCI, isRAWDecoded, reportedHeadroom) = try self.buildFullPixelHDRCIImage(
                     url: url,
                     preferRAW: looksLikeRAW,
                     rawFilter: rawFilter,
-                    scaleFactor: 1.0
+                    scaleFactor: scaleFactor
                 )
                 guard self.isCurrent(gen) else { return }
 
@@ -332,9 +353,10 @@ final class RAWImageLoader: @unchecked Sendable {
                 let photo = LoadedPhoto(
                     url: url,
                     texture: rendered.texture,
-                    pixelWidth: rendered.width,
-                    pixelHeight: rendered.height,
+                    pixelWidth: metaWidth > 0 ? metaWidth : rendered.width,
+                    pixelHeight: metaHeight > 0 ? metaHeight : rendered.height,
                     isPreview: false,
+                    isFullPixel: scaleFactor >= 0.999,
                     isRAW: isRAWDecoded,
                     peakLinearLuminance: max(measuredPeak, reportedHeadroom),
                     targetContentHeadroom: effectiveHeadroom,
@@ -351,6 +373,101 @@ final class RAWImageLoader: @unchecked Sendable {
                 onFullPixel(.failure(error))
             }
         }
+    }
+
+    func requestFullPixel(
+        url: URL,
+        onFullPixel: @escaping @Sendable (Result<LoadedPhoto, Error>) -> Void
+    ) {
+        lock.lock()
+        if let cached = fullPixelCache[url], cached.isFullPixel {
+            lock.unlock()
+            onFullPixel(.success(cached))
+            return
+        }
+        lock.unlock()
+
+        let gen = currentGenerationSnapshot()
+        decodeQueue.async { [weak self] in
+            guard let self = self, self.isCurrent(gen) else { return }
+            let ext = url.pathExtension.lowercased()
+            let looksLikeRAW = Self.rawExtensions.contains(ext)
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+            let (metaWidth, metaHeight, cameraModel) = self.readMetadata(url: url)
+            let rawFilter = looksLikeRAW ? CIRAWFilter(imageURL: url) : nil
+            let start = CFAbsoluteTimeGetCurrent()
+            do {
+                let (fullCI, isRAWDecoded, reportedHeadroom) = try self.buildFullPixelHDRCIImage(
+                    url: url,
+                    preferRAW: looksLikeRAW,
+                    rawFilter: rawFilter,
+                    scaleFactor: 1.0
+                )
+                guard self.isCurrent(gen) else { return }
+                let rendered = try self.renderCIImageToTexture(
+                    fullCI,
+                    generateMipmaps: true,
+                    measurePeak: true
+                )
+                guard self.isCurrent(gen) else { return }
+
+                let measuredPeak = rendered.peakLuminance
+                let effectiveHeadroom: Float
+                if measuredPeak > 1.04 || reportedHeadroom > 1.04 {
+                    let baseHeadroom = max(measuredPeak, reportedHeadroom)
+                    if isRAWDecoded && measuredPeak > 1.15 {
+                        effectiveHeadroom = min(max(baseHeadroom, 4.93), 8.0)
+                    } else {
+                        effectiveHeadroom = min(max(baseHeadroom, 1.0), 8.0)
+                    }
+                } else {
+                    effectiveHeadroom = 1.0
+                }
+
+                let photo = LoadedPhoto(
+                    url: url,
+                    texture: rendered.texture,
+                    pixelWidth: metaWidth > 0 ? metaWidth : rendered.width,
+                    pixelHeight: metaHeight > 0 ? metaHeight : rendered.height,
+                    isPreview: false,
+                    isFullPixel: true,
+                    isRAW: isRAWDecoded,
+                    peakLinearLuminance: max(measuredPeak, reportedHeadroom),
+                    targetContentHeadroom: effectiveHeadroom,
+                    cameraModel: cameraModel,
+                    decodeMilliseconds: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+                )
+                // 全像素单独缓存，显示分辨率纹理继续留着，缩回适应窗口时可以立刻换回去。
+                self.lock.lock()
+                self.fullPixelCache[url] = photo
+                self.lock.unlock()
+                self.ciContext.clearCaches()
+                onFullPixel(.success(photo))
+            } catch {
+                self.ciContext.clearCaches()
+                guard self.isCurrent(gen) else { return }
+                onFullPixel(.failure(error))
+            }
+        }
+    }
+
+    private func currentGenerationSnapshot() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentGeneration
+    }
+
+    private func displayScaleFactor(width: Int, height: Int) -> Float {
+        let longest = max(width, height)
+        guard longest > Self.displayMaxPixelSize else { return 1.0 }
+        return Float(Self.displayMaxPixelSize) / Float(longest)
+    }
+
+    private func scaledCIImage(_ image: CIImage, scaleFactor: Float) -> CIImage {
+        guard scaleFactor < 0.999 else { return image }
+        return image.transformed(by: CGAffineTransform(scaleX: CGFloat(scaleFactor), y: CGFloat(scaleFactor)))
     }
 
     private static func extractExifOrientation(from props: [CFString: Any]?) -> CGImagePropertyOrientation {
@@ -434,7 +551,7 @@ final class RAWImageLoader: @unchecked Sendable {
         rawFilter: CIRAWFilter?,
         scaleFactor: Float
     ) throws -> (CIImage, Bool, Float) {
-        // Path A: Native Apple RAW Engine (CIRAWFilter) at 100% Full Sensor Pixels + Maximum EDR Headroom (2.0)
+        // Path A: Apple RAW 引擎。scaleFactor=1 才是传感器全像素；显示阶段用更小比例压内存。
         if preferRAW, let rawFilter = rawFilter ?? CIRAWFilter(imageURL: url) {
             rawFilter.scaleFactor = scaleFactor
             rawFilter.isDraftModeEnabled = false       // Full precision demosaic
@@ -492,7 +609,7 @@ final class RAWImageLoader: @unchecked Sendable {
                     ci = ci.oriented(orient)
                 }
                 if ci.extent.width > 1 && ci.extent.height > 1 {
-                    return (ci, preferRAW, max(1.0, cgHeadroom))
+                    return (self.scaledCIImage(ci, scaleFactor: scaleFactor), preferRAW, max(1.0, cgHeadroom))
                 }
             }
         }
@@ -500,7 +617,7 @@ final class RAWImageLoader: @unchecked Sendable {
         // Path C: Direct CIImage expandToHDR fallback
         if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true, .toneMapHDRtoSDR: false]),
            ci.extent.width > 1 && ci.extent.height > 1 {
-            return (ci, preferRAW, max(1.0, Float(ci.contentHeadroom)))
+            return (self.scaledCIImage(ci, scaleFactor: scaleFactor), preferRAW, max(1.0, Float(ci.contentHeadroom)))
         }
 
         throw RAWLoaderError.unsupportedFile(url.lastPathComponent)
