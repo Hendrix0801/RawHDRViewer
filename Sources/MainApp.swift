@@ -156,6 +156,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return photoURLs[currentIndex]
     }
 
+    // 记录上一帧 HUD，避免缩放过程中反复改文字、重建按钮图标。
+    private var lastHUDFileName: String = ""
+    private var lastHUDResolution: String = ""
+    private var lastHUDPeak: String = ""
+    private var lastHUDScreenEDR: String = ""
+    private var lastHUDZoom: String = ""
+    private var lastHUDHDREnabled: Bool?
+    private var lastHUDIndexText: String = ""
+    private var lastHUDHasMultiple: Bool?
+
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
@@ -564,52 +574,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let hasMultiple = photoURLs.count > 1
-        navGroupView.isHidden = !hasMultiple
+        if lastHUDHasMultiple != hasMultiple {
+            navGroupView.isHidden = !hasMultiple
+            lastHUDHasMultiple = hasMultiple
+        }
         if hasMultiple {
-            indexLabel.stringValue = "\(currentIndex + 1)/\(photoURLs.count)"
-            prevButton.isEnabled = currentIndex > 0
-            nextButton.isEnabled = currentIndex < photoURLs.count - 1
+            let indexText = "\(currentIndex + 1)/\(photoURLs.count)"
+            if lastHUDIndexText != indexText {
+                indexLabel.stringValue = indexText
+                prevButton.isEnabled = currentIndex > 0
+                nextButton.isEnabled = currentIndex < photoURLs.count - 1
+                lastHUDIndexText = indexText
+            }
         }
 
-        fileNameLabel.stringValue = state.fileName
-        resolutionLabel.stringValue = "\(state.pixelWidth)×\(state.pixelHeight)"
+        if lastHUDFileName != state.fileName {
+            fileNameLabel.stringValue = state.fileName
+            lastHUDFileName = state.fileName
+        }
+
+        let resolutionText = "\(state.pixelWidth)×\(state.pixelHeight)"
+        if lastHUDResolution != resolutionText {
+            resolutionLabel.stringValue = resolutionText
+            lastHUDResolution = resolutionText
+        }
 
         let edr = max(1.0, state.screenEDR)
+        let peakText: String
         if state.isPreviewDecoding {
-            peakHDRLabel.stringValue = "解码中…"
+            peakText = "解码中…"
         } else {
             let peak = max(1.0, state.peakHDR)
-            peakHDRLabel.stringValue = String(format: "高光 %.1f×", peak)
+            peakText = String(format: "高光 %.1f×", peak)
         }
-        screenEDRLabel.stringValue = String(format: "激发 %.1f×", edr)
+        if lastHUDPeak != peakText {
+            peakHDRLabel.stringValue = peakText
+            lastHUDPeak = peakText
+        }
+
+        let screenEDRText = String(format: "激发 %.1f×", edr)
+        if lastHUDScreenEDR != screenEDRText {
+            screenEDRLabel.stringValue = screenEDRText
+            lastHUDScreenEDR = screenEDRText
+        }
 
         let nativePct = Int(round(state.zoomRelativeToNativePixel * 100.0))
+        let zoomText: String
         if abs(state.zoomRelativeToFit - 1.0) < 0.008 {
-            zoomLabel.stringValue = "适应 \(nativePct)%"
+            zoomText = "适应 \(nativePct)%"
         } else if abs(state.zoomRelativeToNativePixel - 1.0) < 0.015 {
-            zoomLabel.stringValue = "100% 1:1"
+            zoomText = "100% 1:1"
         } else {
-            zoomLabel.stringValue = "\(nativePct)%"
+            zoomText = "\(nativePct)%"
+        }
+        if lastHUDZoom != zoomText {
+            zoomLabel.stringValue = zoomText
+            lastHUDZoom = zoomText
         }
 
-        if state.hdrEnabled {
-            hdrToggleButton.setContent(
-                text: "HDR",
-                symbolName: "sun.max.fill",
-                color: NSColor(calibratedRed: 0.48, green: 1.0, blue: 0.68, alpha: 1.0)
-            )
-            if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
-                g.tintColor = NSColor(calibratedRed: 0.14, green: 0.72, blue: 0.38, alpha: 0.16)
+        // 只有 HDR/SDR 真正切换时才重建 SF Symbol，缩放时不要走这条重路径。
+        if lastHUDHDREnabled != state.hdrEnabled {
+            if state.hdrEnabled {
+                hdrToggleButton.setContent(
+                    text: "HDR",
+                    symbolName: "sun.max.fill",
+                    color: NSColor(calibratedRed: 0.48, green: 1.0, blue: 0.68, alpha: 1.0)
+                )
+                if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
+                    g.tintColor = NSColor(calibratedRed: 0.14, green: 0.72, blue: 0.38, alpha: 0.16)
+                }
+            } else {
+                hdrToggleButton.setContent(
+                    text: "SDR",
+                    symbolName: "sun.min",
+                    color: NSColor(white: 0.92, alpha: 0.88)
+                )
+                if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
+                    g.tintColor = nil
+                }
             }
-        } else {
-            hdrToggleButton.setContent(
-                text: "SDR",
-                symbolName: "sun.min",
-                color: NSColor(white: 0.92, alpha: 0.88)
-            )
-            if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
-                g.tintColor = nil
-            }
+            lastHUDHDREnabled = state.hdrEnabled
         }
     }
 
