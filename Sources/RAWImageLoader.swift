@@ -1,0 +1,627 @@
+import Foundation
+import CoreImage
+import CoreGraphics
+import ImageIO
+import Metal
+import AppKit
+
+struct LoadedPhoto: @unchecked Sendable {
+    let url: URL
+    let texture: MTLTexture
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let isPreview: Bool
+    let isRAW: Bool
+    let peakLinearLuminance: Float
+    let targetContentHeadroom: Float
+    let cameraModel: String?
+    let decodeMilliseconds: Double
+}
+
+enum RAWLoaderError: LocalizedError {
+    case unsupportedFile(String)
+    case textureCreationFailed
+    case renderFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedFile(let name):
+            return "无法解码图像文件：\(name)"
+        case .textureCreationFailed:
+            return "无法分配 GPU 16-bit HDR 纹理"
+        case .renderFailed(let msg):
+            return "GPU 解码渲染失败：\(msg)"
+        }
+    }
+}
+
+final class RAWImageLoader: @unchecked Sendable {
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let ciContext: CIContext
+    private let linearP3: CGColorSpace
+    private let decodeQueue = DispatchQueue(label: "com.hendrix.rawhdrviewer.decode", qos: .userInitiated)
+    private let prefetchQueue = DispatchQueue(label: "com.hendrix.rawhdrviewer.prefetch", qos: .utility)
+
+    private let lock = NSLock()
+    private var currentGeneration: UInt64 = 0
+    private var prefetchGeneration: UInt64 = 0
+    // Strictly bounded 2-slot full-pixel HDR texture cache (current + 1 prefetched neighbor)
+    // Keeps RAM flat even when flipping through thousands of Sony .ARW photos!
+    private var fullPixelCache: [URL: LoadedPhoto] = [:]
+
+    static let rawExtensions: Set<String> = [
+        "arw", "srf", "sr2", "dng", "cr2", "cr3", "nef", "nrw",
+        "raf", "orf", "rw2", "pef", "srw", "3fr", "fff", "iiq", "raw", "rwl"
+    ]
+
+    static let fallbackImageExtensions: Set<String> = [
+        "hif", "heic", "heif", "avif", "jpg", "jpeg", "png", "tif", "tiff", "exr", "webp"
+    ]
+
+    static func scanFolderForPhotos(folderURL: URL) -> (urls: [URL], rawOnly: Bool) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isHiddenKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return ([], true)
+        }
+
+        var rawFiles: [URL] = []
+        var otherImages: [URL] = []
+        for item in items {
+            let ext = item.pathExtension.lowercased()
+            if rawExtensions.contains(ext) {
+                rawFiles.append(item)
+            } else if fallbackImageExtensions.contains(ext) {
+                otherImages.append(item)
+            }
+        }
+
+        let naturalSort: (URL, URL) -> Bool = {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+
+        if !rawFiles.isEmpty {
+            return (rawFiles.sorted(by: naturalSort), true)
+        }
+        return (otherImages.sorted(by: naturalSort), false)
+    }
+
+    init(device: MTLDevice, commandQueue: MTLCommandQueue) {
+        self.device = device
+        self.commandQueue = commandQueue
+        self.linearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
+        self.ciContext = CIContext(mtlDevice: device, options: [
+            .workingColorSpace: linearP3,
+            .outputColorSpace: linearP3,
+            .workingFormat: CIFormat.RGBAh,
+            .cacheIntermediates: false,
+            .name: "RAWHDRFullPixelContext"
+        ])
+    }
+
+    func nextGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        currentGeneration &+= 1
+        return currentGeneration
+    }
+
+    func isCurrent(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == currentGeneration
+    }
+
+    func cachedFullPixel(for url: URL) -> LoadedPhoto? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fullPixelCache[url]
+    }
+
+    private func storeCachedPhoto(_ photo: LoadedPhoto, keeping allowedURLs: Set<URL>) {
+        lock.lock()
+        defer { lock.unlock() }
+        fullPixelCache[photo.url] = photo
+        // Strictly evict anything outside current + immediate prefetch neighbor
+        for key in Array(fullPixelCache.keys) where !allowedURLs.contains(key) {
+            fullPixelCache.removeValue(forKey: key)
+        }
+    }
+
+    func pruneCache(keeping allowedURLs: Set<URL>) {
+        lock.lock()
+        defer { lock.unlock() }
+        for key in Array(fullPixelCache.keys) where !allowedURLs.contains(key) {
+            fullPixelCache.removeValue(forKey: key)
+        }
+    }
+
+    func cancelPrefetch() {
+        lock.lock()
+        defer { lock.unlock() }
+        prefetchGeneration &+= 1
+    }
+
+    func prefetchFullPixel(url: URL, keepingWith currentURL: URL) {
+        lock.lock()
+        if fullPixelCache[url] != nil {
+            lock.unlock()
+            return
+        }
+        prefetchGeneration &+= 1
+        let pGen = prefetchGeneration
+        let activeMainGen = currentGeneration
+        lock.unlock()
+
+        prefetchQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let stillValid = (self.prefetchGeneration == pGen && self.currentGeneration == activeMainGen)
+            self.lock.unlock()
+            guard stillValid else { return }
+
+            let ext = url.pathExtension.lowercased()
+            let looksLikeRAW = Self.rawExtensions.contains(ext)
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+            let (_, _, cameraModel) = self.readMetadata(url: url)
+            let start = CFAbsoluteTimeGetCurrent()
+            guard let (fullCI, isRAWDecoded, reportedHeadroom) = try? self.buildFullPixelHDRCIImage(
+                url: url,
+                preferRAW: looksLikeRAW
+            ) else { return }
+
+            self.lock.lock()
+            let stillValid2 = (self.prefetchGeneration == pGen && self.currentGeneration == activeMainGen)
+            self.lock.unlock()
+            guard stillValid2 else { return }
+
+            guard let rendered = try? self.renderCIImageToTexture(
+                fullCI,
+                generateMipmaps: true,
+                measurePeak: true
+            ) else { return }
+
+            let measuredPeak = rendered.peakLuminance
+            let effectiveHeadroom: Float
+            if measuredPeak > 1.04 || reportedHeadroom > 1.04 {
+                let baseHeadroom = max(measuredPeak, reportedHeadroom)
+                effectiveHeadroom = (isRAWDecoded && measuredPeak > 1.15)
+                    ? min(max(baseHeadroom, 4.93), 8.0)
+                    : min(max(baseHeadroom, 1.0), 8.0)
+            } else {
+                effectiveHeadroom = 1.0
+            }
+
+            let photo = LoadedPhoto(
+                url: url,
+                texture: rendered.texture,
+                pixelWidth: rendered.width,
+                pixelHeight: rendered.height,
+                isPreview: false,
+                isRAW: isRAWDecoded,
+                peakLinearLuminance: max(measuredPeak, reportedHeadroom),
+                targetContentHeadroom: effectiveHeadroom,
+                cameraModel: cameraModel,
+                decodeMilliseconds: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            )
+
+            self.lock.lock()
+            if self.prefetchGeneration == pGen && self.currentGeneration == activeMainGen {
+                self.fullPixelCache[url] = photo
+                let keep: Set<URL> = [currentURL, url]
+                for key in Array(self.fullPixelCache.keys) where !keep.contains(key) {
+                    self.fullPixelCache.removeValue(forKey: key)
+                }
+            }
+            self.lock.unlock()
+        }
+    }
+
+    func loadPhoto(
+        url: URL,
+        neighborToKeep: URL? = nil,
+        onPreview: @escaping @Sendable (LoadedPhoto) -> Void,
+        onFullPixel: @escaping @Sendable (Result<LoadedPhoto, Error>) -> Void
+    ) {
+        let gen = nextGeneration()
+        cancelPrefetch()
+
+        let keepSet: Set<URL> = neighborToKeep.map { [url, $0] } ?? [url]
+
+        // Instant <1ms VRAM cache hit if prefetched!
+        if let cached = cachedFullPixel(for: url) {
+            pruneCache(keeping: keepSet)
+            onFullPixel(.success(cached))
+            return
+        }
+        pruneCache(keeping: keepSet)
+
+        decodeQueue.async { [weak self] in
+            guard let self = self, self.isCurrent(gen) else { return }
+            let startTime = CFAbsoluteTimeGetCurrent()
+            let ext = url.pathExtension.lowercased()
+            let looksLikeRAW = Self.rawExtensions.contains(ext)
+
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+
+            let (metaWidth, metaHeight, cameraModel) = self.readMetadata(url: url)
+
+            // STAGE 1: Fast embedded preview (< 15ms) while immediately requesting XDR panel ramp for RAW
+            if looksLikeRAW, let previewCI = self.extractFastPreview(url: url), self.isCurrent(gen) {
+                if let previewTex = try? self.renderCIImageToTexture(
+                    previewCI,
+                    generateMipmaps: true,
+                    measurePeak: false
+                ) {
+                    let previewElapsed = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                    // Ensure preview dimensions strictly match preview texture orientation so portrait photos never flash landscape
+                    let useMetaSize = metaWidth > 0 && metaHeight > 0 &&
+                        ((metaWidth >= metaHeight) == (previewTex.width >= previewTex.height))
+                    let previewPhoto = LoadedPhoto(
+                        url: url,
+                        texture: previewTex.texture,
+                        pixelWidth: useMetaSize ? metaWidth : previewTex.width,
+                        pixelHeight: useMetaSize ? metaHeight : previewTex.height,
+                        isPreview: true,
+                        isRAW: true,
+                        peakLinearLuminance: 1.0,
+                        targetContentHeadroom: 4.93, // Pre-warm XDR Mini-LED backlight immediately while full RAW decodes!
+                        cameraModel: cameraModel,
+                        decodeMilliseconds: previewElapsed
+                    )
+                    if self.isCurrent(gen) {
+                        onPreview(previewPhoto)
+                    }
+                }
+            }
+
+            guard self.isCurrent(gen) else { return }
+
+            // STAGE 2: 100% Full-Pixel Native HDR Decode (Extended Dynamic Range Float16)
+            let fullStart = CFAbsoluteTimeGetCurrent()
+            do {
+                let (fullCI, isRAWDecoded, reportedHeadroom) = try self.buildFullPixelHDRCIImage(
+                    url: url,
+                    preferRAW: looksLikeRAW
+                )
+                guard self.isCurrent(gen) else { return }
+
+                let rendered = try self.renderCIImageToTexture(
+                    fullCI,
+                    generateMipmaps: true,
+                    measurePeak: true
+                )
+                guard self.isCurrent(gen) else { return }
+
+                // Determine optimal content headroom for CAMetalLayer.contentsHeadroom (matching Preview.app's ~4.93x XDR target)
+                let measuredPeak = rendered.peakLuminance
+                let effectiveHeadroom: Float
+                if measuredPeak > 1.04 || reportedHeadroom > 1.04 {
+                    // Use true local peak without dilution; ensure at least Apple's default HDR headroom (~4.93x) when HDR highlights exist
+                    let baseHeadroom = max(measuredPeak, reportedHeadroom)
+                    if isRAWDecoded && measuredPeak > 1.15 {
+                        effectiveHeadroom = min(max(baseHeadroom, 4.93), 8.0)
+                    } else {
+                        effectiveHeadroom = min(max(baseHeadroom, 1.0), 8.0)
+                    }
+                } else {
+                    effectiveHeadroom = 1.0
+                }
+
+                let fullElapsed = (CFAbsoluteTimeGetCurrent() - fullStart) * 1000.0
+                let photo = LoadedPhoto(
+                    url: url,
+                    texture: rendered.texture,
+                    pixelWidth: rendered.width,
+                    pixelHeight: rendered.height,
+                    isPreview: false,
+                    isRAW: isRAWDecoded,
+                    peakLinearLuminance: max(measuredPeak, reportedHeadroom),
+                    targetContentHeadroom: effectiveHeadroom,
+                    cameraModel: cameraModel,
+                    decodeMilliseconds: fullElapsed
+                )
+                self.storeCachedPhoto(photo, keeping: keepSet)
+                onFullPixel(.success(photo))
+            } catch {
+                guard self.isCurrent(gen) else { return }
+                onFullPixel(.failure(error))
+            }
+        }
+    }
+
+    private static func extractExifOrientation(from props: [CFString: Any]?) -> CGImagePropertyOrientation {
+        if let num = props?[kCGImagePropertyOrientation] as? NSNumber,
+           let orient = CGImagePropertyOrientation(rawValue: num.uint32Value) {
+            return orient
+        }
+        if let tiff = props?[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let num = tiff[kCGImagePropertyTIFFOrientation] as? NSNumber,
+           let orient = CGImagePropertyOrientation(rawValue: num.uint32Value) {
+            return orient
+        }
+        return .up
+    }
+
+    private func readMetadata(url: URL) -> (width: Int, height: Int, camera: String?) {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            return (0, 0, nil)
+        }
+        var w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        var h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let orient = Self.extractExifOrientation(from: props)
+        switch orient {
+        case .leftMirrored, .right, .rightMirrored, .left:
+            swap(&w, &h)
+        default:
+            break
+        }
+        var model: String? = nil
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            let make = (tiff[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mod = (tiff[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let mod = mod, !mod.isEmpty {
+                if let make = make, !make.isEmpty, !mod.localizedCaseInsensitiveContains(make) {
+                    model = "\(make) \(mod)"
+                } else {
+                    model = mod
+                }
+            }
+        }
+        return (w, h, model)
+    }
+
+    private func extractFastPreview(url: URL) -> CIImage? {
+        if let rawFilter = CIRAWFilter(imageURL: url),
+           var preview = rawFilter.previewImage,
+           preview.extent.width > 64 && preview.extent.height > 64 {
+            // CIRAWFilter.previewImage returns the unrotated sensor-orientation embedded JPEG!
+            // Apply rawFilter.orientation whenever preview still matches raw unrotated sensor orientation.
+            let orient = rawFilter.orientation
+            if orient != .up {
+                let previewHasPropOrient = (preview.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
+                let native = rawFilter.nativeSize
+                let needsSwap = (orient == .left || orient == .right || orient == .leftMirrored || orient == .rightMirrored)
+                let previewIsLandscape = preview.extent.width >= preview.extent.height
+                let nativeIsLandscape = native.width >= native.height
+                if !needsSwap || (previewIsLandscape == nativeIsLandscape) || previewHasPropOrient != 1 {
+                    preview = preview.oriented(orient)
+                }
+            }
+            return preview
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2560
+        ]
+        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        return CIImage(cgImage: cgThumb)
+    }
+
+    private func buildFullPixelHDRCIImage(url: URL, preferRAW: Bool) throws -> (CIImage, Bool, Float) {
+        // Path A: Native Apple RAW Engine (CIRAWFilter) at 100% Full Sensor Pixels + Maximum EDR Headroom (2.0)
+        if preferRAW, let rawFilter = CIRAWFilter(imageURL: url) {
+            rawFilter.scaleFactor = 1.0                // 100% Full native sensor resolution!
+            rawFilter.isDraftModeEnabled = false       // Full precision demosaic
+            rawFilter.isGamutMappingEnabled = true
+            rawFilter.extendedDynamicRangeAmount = 2.0 // Maximum extended dynamic range sensor highlights (> 1.0 .. ~6.0+)
+
+            if rawFilter.isLensCorrectionSupported {
+                rawFilter.isLensCorrectionEnabled = true
+            }
+            if #available(macOS 26.0, *) {
+                // MUST keep highlight recovery ENABLED! Without it, Bayer green channel saturates ~1 stop earlier
+                // than white-balanced R & B on blown sunlit areas, turning pure white highlights neon magenta/pink!
+                if rawFilter.isHighlightRecoverySupported {
+                    rawFilter.isHighlightRecoveryEnabled = true
+                }
+            }
+
+            if let out = rawFilter.outputImage, out.extent.width > 1 && out.extent.height > 1 {
+                return (out, true, 4.93)
+            }
+
+            if #available(macOS 27.0, *) {
+                let sem = DispatchSemaphore(value: 0)
+                _ = rawFilter.downloadResources(timeout: 5.0) { _ in
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 5.5)
+                if let out = rawFilter.outputImage, out.extent.width > 1 && out.extent.height > 1 {
+                    return (out, true, 4.93)
+                }
+            }
+
+            for ver in rawFilter.supportedDecoderVersions.reversed() {
+                rawFilter.decoderVersion = ver
+                if let out = rawFilter.outputImage, out.extent.width > 1 && out.extent.height > 1 {
+                    return (out, true, 4.93)
+                }
+            }
+        }
+
+        // Path B: ImageIO kCGImageSourceDecodeToHDR (Preview.app's exact HDR pipeline for Gain-Map JPEG/HEIC, 10-bit Sony HIF, EXR, and fallback RAW)
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let orient = Self.extractExifOrientation(from: props)
+
+            let hdrOpts: [CFString: Any] = [
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceShouldAllowFloat: true,
+                kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR
+            ]
+            if let cgImg = CGImageSourceCreateImageAtIndex(src, 0, hdrOpts as CFDictionary) {
+                let cgHeadroom = Float(cgImg.contentHeadroom)
+                var ci = CIImage(cgImage: cgImg, options: [.toneMapHDRtoSDR: false])
+                if orient != .up {
+                    ci = ci.oriented(orient)
+                }
+                if ci.extent.width > 1 && ci.extent.height > 1 {
+                    return (ci, preferRAW, max(1.0, cgHeadroom))
+                }
+            }
+        }
+
+        // Path C: Direct CIImage expandToHDR fallback
+        if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true, .toneMapHDRtoSDR: false]),
+           ci.extent.width > 1 && ci.extent.height > 1 {
+            return (ci, preferRAW, max(1.0, Float(ci.contentHeadroom)))
+        }
+
+        throw RAWLoaderError.unsupportedFile(url.lastPathComponent)
+    }
+
+    private func renderCIImageToTexture(
+        _ inputImage: CIImage,
+        generateMipmaps: Bool,
+        measurePeak: Bool
+    ) throws -> (texture: MTLTexture, width: Int, height: Int, peakLuminance: Float) {
+        let rawExtent = inputImage.extent.integral
+        var normalized = inputImage
+        if rawExtent.minX != 0 || rawExtent.minY != 0 {
+            normalized = normalized.transformed(
+                by: CGAffineTransform(translationX: -rawExtent.minX, y: -rawExtent.minY)
+            )
+        }
+
+        var targetW = Int(rawExtent.width)
+        var targetH = Int(rawExtent.height)
+        guard targetW > 0 && targetH > 0 else {
+            throw RAWLoaderError.unsupportedFile("尺寸无效")
+        }
+
+        let maxDim = 16384
+        if targetW > maxDim || targetH > maxDim {
+            let scale = Double(maxDim) / Double(max(targetW, targetH))
+            normalized = normalized.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            targetW = min(maxDim, max(1, Int(round(Double(targetW) * scale))))
+            targetH = min(maxDim, max(1, Int(round(Double(targetH) * scale))))
+        }
+
+        let mipLevels = generateMipmaps ? (Int(floor(log2(Double(max(targetW, targetH))))) + 1) : 1
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: targetW,
+            height: targetH,
+            mipmapped: generateMipmaps
+        )
+        desc.mipmapLevelCount = mipLevels
+        desc.storageMode = .private
+        desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+
+        guard let texture = device.makeTexture(descriptor: desc) else {
+            throw RAWLoaderError.textureCreationFailed
+        }
+
+        // Render in 3072x3072 tiles (~72 MB per tile, safely below CoreImage's 256 MB maxRenderLoad)
+        let tileSize = 3072
+        for ty in stride(from: 0, to: targetH, by: tileSize) {
+            let th = min(tileSize, targetH - ty)
+            for tx in stride(from: 0, to: targetW, by: tileSize) {
+                let tw = min(tileSize, targetW - tx)
+                let tileRect = CGRect(x: tx, y: ty, width: tw, height: th)
+
+                let dest = CIRenderDestination(mtlTexture: texture, commandBuffer: nil)
+                dest.isFlipped = true
+                dest.colorSpace = linearP3
+
+                do {
+                    let task = try ciContext.startTask(
+                        toRender: normalized,
+                        from: tileRect,
+                        to: dest,
+                        at: CGPoint(x: tx, y: ty)
+                    )
+                    try task.waitUntilCompleted()
+                } catch {
+                    throw RAWLoaderError.renderFailed(error.localizedDescription)
+                }
+            }
+        }
+
+        var peakLum: Float = 1.0
+        if let cmdBuf = commandQueue.makeCommandBuffer() {
+            if generateMipmaps && mipLevels > 1, let blit = cmdBuf.makeBlitCommandEncoder() {
+                blit.generateMipmaps(for: texture)
+                blit.endEncoding()
+            }
+
+            var probeBuffer: MTLBuffer? = nil
+            var probeW = 0
+            var probeH = 0
+            var probeBytesPerRow = 0
+
+            if measurePeak && mipLevels > 1 {
+                // Sample a finer ~512px mip level so small specular highlights (sun glints, neon lights, catchlights)
+                // aren't averaged away! (~512x340 float16 = ~1.3 MB fast readback, < 0.25ms on M4)
+                var chosenLevel = 0
+                for lvl in 0..<mipLevels {
+                    let mw = max(1, targetW >> lvl)
+                    let mh = max(1, targetH >> lvl)
+                    chosenLevel = lvl
+                    if max(mw, mh) <= 640 { break }
+                }
+                probeW = max(1, targetW >> chosenLevel)
+                probeH = max(1, targetH >> chosenLevel)
+                probeBytesPerRow = ((probeW * 8 + 255) / 256) * 256
+                if let buf = device.makeBuffer(length: probeBytesPerRow * probeH, options: .storageModeShared),
+                   let blit = cmdBuf.makeBlitCommandEncoder() {
+                    blit.copy(
+                        from: texture,
+                        sourceSlice: 0,
+                        sourceLevel: chosenLevel,
+                        sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                        sourceSize: MTLSize(width: probeW, height: probeH, depth: 1),
+                        to: buf,
+                        destinationOffset: 0,
+                        destinationBytesPerRow: probeBytesPerRow,
+                        destinationBytesPerImage: probeBytesPerRow * probeH
+                    )
+                    blit.endEncoding()
+                    probeBuffer = buf
+                }
+            }
+
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+
+            if let buf = probeBuffer {
+                let rawPtr = buf.contents()
+                var maxVal: Float = 1.0
+                for row in 0..<probeH {
+                    let rowPtr = rawPtr.advanced(by: row * probeBytesPerRow).assumingMemoryBound(to: Float16.self)
+                    for col in 0..<probeW {
+                        let base = col * 4
+                        let r = Float(rowPtr[base])
+                        let g = Float(rowPtr[base + 1])
+                        let b = Float(rowPtr[base + 2])
+                        let m = max(r, max(g, b))
+                        if m.isFinite && m > maxVal {
+                            maxVal = m
+                        }
+                    }
+                }
+                peakLum = maxVal
+            }
+        }
+
+        return (texture, targetW, targetH, peakLum)
+    }
+}

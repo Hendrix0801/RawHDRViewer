@@ -1,0 +1,931 @@
+import AppKit
+import Metal
+import QuartzCore
+import simd
+
+struct CanvasHUDState {
+    var hasPhoto: Bool
+    var fileName: String
+    var pixelWidth: Int
+    var pixelHeight: Int
+    var isPreviewDecoding: Bool
+    var isRAW: Bool
+    var hdrEnabled: Bool
+    var peakHDR: Float
+    var screenEDR: Float
+    var zoomRelativeToFit: Double
+    var zoomRelativeToNativePixel: Double
+}
+
+final class InteractiveMetalCanvasView: NSView {
+    // MARK: - Metal Core
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    private var pipelineState: MTLRenderPipelineState!
+    private var trilinearAnisoSampler: MTLSamplerState!
+    private var linearZeroMipSampler: MTLSamplerState!
+    private var metalLayer: CAMetalLayer!
+    private let linearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
+
+    // MARK: - Photo State (Strictly 1 active texture in VRAM at a time)
+    private var currentTexture: MTLTexture?
+    private var imageWidth: Double = 1.0
+    private var imageHeight: Double = 1.0
+    private var currentFileName: String = ""
+    private var isPreviewDecoding: Bool = false
+    private var isRAWPhoto: Bool = false
+    private var peakHDRLuminance: Float = 1.0
+    private var activeContentHeadroom: Float = 4.93
+
+    // MARK: - HDR / XDR Hardware Backlight Scheduling State
+    private(set) var hdrEnabled: Bool = true
+    private var hdrMixCurrent: Float = 1.0
+    private var hdrMixTarget: Float = 1.0
+    private var hdrRampHoldTimer: Double = 0.0 // Tracks ~2.5s XDR Mini-LED hardware backlight ramp for live HUD update
+    private var imageOpacity: Float = 1.0
+
+    // MARK: - Camera Transform State (Double precision)
+    private var zoom: Double = 1.0
+    private var offset: SIMD2<Double> = .zero
+    private let minZoom: Double = 1.0
+
+    // MARK: - Gesture & 120Hz Physics State
+    private var displayLink: CADisplayLink?
+    private var lastFrameTimestamp: CFTimeInterval = 0
+
+    // 1) Trackpad Pinch-to-Zoom
+    private var isPinching: Bool = false
+    private var pinchRawZoom: Double = 1.0
+    private var lastPinchFocalPoint: SIMD2<Double> = .zero
+
+    // 2) Command + Scroll Wheel Smooth Zoom
+    private var wheelZoomActive: Bool = false
+    private var wheelTargetZoom: Double = 1.0
+    private var wheelAnchorPoint: SIMD2<Double> = .zero
+
+    // 3) Critically-Damped 120Hz iOS Spring
+    private var springActive: Bool = false
+    private var springTargetZoom: Double = 1.0
+    private var springTargetOffset: SIMD2<Double> = .zero
+    private var springLogZoomVelocity: Double = 0.0
+    private var springOffsetVelocity: SIMD2<Double> = .zero
+
+    // 4) Mouse Drag & Inertia Panning
+    private var isMouseDragging: Bool = false
+    private var lastDragPoint: SIMD2<Double> = .zero
+    private var dragVelocity: SIMD2<Double> = .zero
+    private var lastDragTimestamp: TimeInterval = 0
+    private var mouseCoastActive: Bool = false
+
+    // 5) Trackpad Two-Finger Pan State
+    private var isTrackpadPanning: Bool = false
+
+    // Callbacks
+    var onFilesDropped: (([URL]) -> Void)?
+    var onHUDUpdate: ((CanvasHUDState) -> Void)?
+    var onNavigateDelta: ((Int) -> Void)?
+    var onOpenInCameraRaw: (() -> Void)?
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    // MARK: - Init
+    init(device: MTLDevice, commandQueue: MTLCommandQueue) {
+        self.device = device
+        self.commandQueue = commandQueue
+        super.init(frame: .zero)
+
+        wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+        registerForDraggedTypes([.fileURL])
+
+        setupMetalPipeline()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(screenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        displayLink?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        let layer = CAMetalLayer()
+        layer.device = device
+        layer.pixelFormat = .rgba16Float
+        layer.colorspace = linearP3
+        layer.edrMetadata = nil
+        if #available(macOS 15.0, *) {
+            // CRITICAL: Do NOT let CAHDRProcessor double-tonemap our already display-referred linear Display P3 float16 values!
+            // With .never, linear 1.0 = SDR white and linear 4.0 = 4.0x physical XDR brightness (1600 nits) direct to IOMFBDisplay!
+            layer.toneMapMode = .never
+        }
+        if #available(macOS 26.0, *) {
+            layer.preferredDynamicRange = .standard
+            layer.contentsHeadroom = 1.0
+        }
+        layer.wantsExtendedDynamicRangeContent = false
+        layer.isOpaque = true
+        layer.framebufferOnly = true
+        layer.maximumDrawableCount = 3
+        layer.presentsWithTransaction = false
+        self.metalLayer = layer
+        return layer
+    }
+
+    private func syncLayerHardwareEDRState(engageXDR: Bool) {
+        guard let layer = metalLayer else { return }
+        let headroom = engageXDR ? CGFloat(max(activeContentHeadroom, 4.93)) : 1.0
+        let shouldEnableHDR = engageXDR
+
+        if #available(macOS 15.0, *) {
+            if layer.toneMapMode != .never {
+                layer.toneMapMode = .never
+            }
+        }
+        if #available(macOS 26.0, *) {
+            let desiredRange: CALayer.DynamicRange = shouldEnableHDR ? .high : .standard
+            if layer.preferredDynamicRange != desiredRange {
+                layer.preferredDynamicRange = desiredRange
+            }
+            if abs(layer.contentsHeadroom - headroom) > 0.01 {
+                layer.contentsHeadroom = headroom
+            }
+        }
+        if layer.wantsExtendedDynamicRangeContent != shouldEnableHDR {
+            layer.wantsExtendedDynamicRangeContent = shouldEnableHDR
+        }
+    }
+
+    private func setupMetalPipeline() {
+        let library = try! device.makeLibrary(source: MetalShaders.source, options: nil)
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = library.makeFunction(name: "viewerVertex")
+        desc.fragmentFunction = library.makeFunction(name: "viewerFragment")
+        desc.colorAttachments[0].pixelFormat = .rgba16Float
+        pipelineState = try! device.makeRenderPipelineState(descriptor: desc)
+
+        let anisoDesc = MTLSamplerDescriptor()
+        anisoDesc.minFilter = .linear
+        anisoDesc.magFilter = .linear
+        anisoDesc.mipFilter = .linear
+        anisoDesc.maxAnisotropy = 16
+        anisoDesc.sAddressMode = .clampToEdge
+        anisoDesc.tAddressMode = .clampToEdge
+        trilinearAnisoSampler = device.makeSamplerState(descriptor: anisoDesc)!
+
+        let sharpDesc = MTLSamplerDescriptor()
+        sharpDesc.minFilter = .linear
+        sharpDesc.magFilter = .linear
+        sharpDesc.mipFilter = .notMipmapped
+        sharpDesc.sAddressMode = .clampToEdge
+        sharpDesc.tAddressMode = .clampToEdge
+        linearZeroMipSampler = device.makeSamplerState(descriptor: sharpDesc)!
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else {
+            displayLink?.invalidate()
+            displayLink = nil
+            return
+        }
+        setupDisplayLink()
+        syncDrawableSize()
+        renderSingleFrame()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncDrawableSize()
+        renderSingleFrame()
+    }
+
+    override func layout() {
+        super.layout()
+        syncDrawableSize()
+        if !isPinching {
+            offset = clampedOffset(for: offset, atZoom: zoom)
+        }
+        renderSingleFrame()
+        notifyHUD()
+    }
+
+    private func syncDrawableSize() {
+        guard let metalLayer = metalLayer else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        metalLayer.contentsScale = scale
+        let pixelW = max(1.0, round(bounds.width * scale))
+        let pixelH = max(1.0, round(bounds.height * scale))
+        let targetSize = CGSize(width: pixelW, height: pixelH)
+        if metalLayer.drawableSize != targetSize {
+            metalLayer.drawableSize = targetSize
+        }
+    }
+
+    // MARK: - 120Hz ProMotion DisplayLink
+    private func setupDisplayLink() {
+        displayLink?.invalidate()
+        let link = self.displayLink(target: self, selector: #selector(displayLinkTick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        link.isPaused = true
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+    }
+
+    private func wakeDisplayLink() {
+        guard let link = displayLink else {
+            renderSingleFrame()
+            return
+        }
+        if link.isPaused {
+            lastFrameTimestamp = CACurrentMediaTime()
+            link.isPaused = false
+        }
+    }
+
+    @objc private func screenParametersChanged() {
+        hdrRampHoldTimer = max(hdrRampHoldTimer, 0.5)
+        wakeDisplayLink()
+    }
+
+    // MARK: - Public Photo Presentation API
+    func displayLoadedPhoto(_ photo: LoadedPhoto, preserveCameraIfSameURL: Bool) {
+        let isUpgradeFromPreview = preserveCameraIfSameURL && (currentFileName == photo.url.lastPathComponent) && currentTexture != nil
+
+        currentTexture = photo.texture
+        imageWidth = Double(max(1, photo.pixelWidth))
+        imageHeight = Double(max(1, photo.pixelHeight))
+        currentFileName = photo.url.lastPathComponent
+        isPreviewDecoding = photo.isPreview
+        isRAWPhoto = photo.isRAW
+        peakHDRLuminance = photo.peakLinearLuminance
+        activeContentHeadroom = photo.targetContentHeadroom
+
+        // Immediately tell QuartzCore/WindowServer to schedule the XDR Mini-LED backlight boost!
+        syncLayerHardwareEDRState(engageXDR: hdrEnabled)
+
+        if !isUpgradeFromPreview {
+            cancelAllAnimations()
+            zoom = 1.0
+            offset = .zero
+            imageOpacity = 1.0
+            hdrMixCurrent = hdrEnabled ? 1.0 : 0.0
+            hdrMixTarget = hdrEnabled ? 1.0 : 0.0
+        } else {
+            imageOpacity = 1.0
+            if hdrEnabled {
+                // Smoothly bloom from SDR preview into full XDR highlights as full-pixel RAW texture swaps in
+                hdrMixCurrent = 0.15
+                hdrMixTarget = 1.0
+            }
+        }
+
+        // Keep polling live NSScreen.maximumExtendedDynamicRangeColorComponentValue during the ~2.2s XDR hardware ramp
+        hdrRampHoldTimer = 2.6
+        wakeDisplayLink()
+        notifyHUD()
+    }
+
+    func toggleHDRMode() {
+        guard currentTexture != nil else { return }
+        hdrEnabled.toggle()
+        if hdrEnabled {
+            // Engage hardware XDR backlight immediately on turning HDR ON
+            syncLayerHardwareEDRState(engageXDR: true)
+        }
+        hdrMixTarget = hdrEnabled ? 1.0 : 0.0
+        hdrRampHoldTimer = max(hdrRampHoldTimer, 2.4)
+        wakeDisplayLink()
+        notifyHUD()
+    }
+
+    func zoomToFitAnimated() {
+        guard currentTexture != nil else { return }
+        startSpring(toZoom: 1.0, toOffset: .zero)
+    }
+
+    func zoomToNative1xAnimated(anchor: SIMD2<Double>? = nil) {
+        guard currentTexture != nil else { return }
+        let target = max(1.0, nativePixelZoom)
+        let focal = anchor ?? .zero
+        let projectedOffset = focal - (focal - offset) * (target / zoom)
+        let clamped = clampedOffset(for: projectedOffset, atZoom: target)
+        startSpring(toZoom: target, toOffset: clamped)
+    }
+
+    // MARK: - Camera Geometry Helpers
+    private var fitScale: Double {
+        let vw = max(1.0, Double(bounds.width))
+        let vh = max(1.0, Double(bounds.height))
+        return min(vw / imageWidth, vh / imageHeight)
+    }
+
+    private var backingScale: Double {
+        Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+    }
+
+    private var nativePixelZoom: Double {
+        1.0 / max(1e-6, fitScale * backingScale)
+    }
+
+    private var maxZoom: Double {
+        max(nativePixelZoom * 24.0, 32.0)
+    }
+
+    private func maxAllowedOffset(atZoom z: Double) -> SIMD2<Double> {
+        let vw = max(1.0, Double(bounds.width))
+        let vh = max(1.0, Double(bounds.height))
+        let dispW = imageWidth * fitScale * z
+        let dispH = imageHeight * fitScale * z
+        return SIMD2<Double>(
+            max(0.0, (dispW - vw) * 0.5),
+            max(0.0, (dispH - vh) * 0.5)
+        )
+    }
+
+    private func clampedOffset(for candidate: SIMD2<Double>, atZoom z: Double) -> SIMD2<Double> {
+        let lim = maxAllowedOffset(atZoom: z)
+        return SIMD2<Double>(
+            min(max(candidate.x, -lim.x), lim.x),
+            min(max(candidate.y, -lim.y), lim.y)
+        )
+    }
+
+    private func viewCenteredPoint(from event: NSEvent) -> SIMD2<Double> {
+        let local = convert(event.locationInWindow, from: nil)
+        return SIMD2<Double>(
+            Double(local.x) - Double(bounds.width) * 0.5,
+            Double(local.y) - Double(bounds.height) * 0.5
+        )
+    }
+
+    private func rubberBandZoom(from rawZoom: Double) -> Double {
+        let hi = maxZoom
+        if rawZoom < minZoom {
+            let ratio = max(rawZoom / minZoom, 1e-4)
+            let logUnder = -log(ratio)
+            return minZoom * exp(-0.48 * log1p(logUnder / 0.48))
+        } else if rawZoom > hi {
+            let ratio = rawZoom / hi
+            let logOver = log(ratio)
+            return hi * exp(0.35 * log1p(logOver / 0.35))
+        } else {
+            return rawZoom
+        }
+    }
+
+    private func inverseRubberBandZoom(from displayZoom: Double) -> Double {
+        let hi = maxZoom
+        if displayZoom < minZoom {
+            let logDisp = -log(max(displayZoom / minZoom, 1e-3))
+            let logUnder = 0.48 * (exp(min(logDisp / 0.48, 8.0)) - 1.0)
+            return minZoom * exp(-logUnder)
+        } else if displayZoom > hi {
+            let logDisp = log(displayZoom / hi)
+            let logOver = 0.35 * (exp(min(logDisp / 0.35, 8.0)) - 1.0)
+            return hi * exp(logOver)
+        } else {
+            return displayZoom
+        }
+    }
+
+    private func applyPanDeltaWithRubberBand(_ delta: SIMD2<Double>, to current: SIMD2<Double>, atZoom z: Double) -> SIMD2<Double> {
+        let lim = maxAllowedOffset(atZoom: z)
+        var next = current
+        for axis in 0..<2 {
+            let c = current[axis]
+            let d = delta[axis]
+            let l = lim[axis]
+            let outside = (c > l && d > 0) || (c < -l && d < 0)
+            if outside {
+                let overDist = abs(c) - l
+                let resistance = 1.0 / (1.0 + overDist / 180.0) * 0.36
+                next[axis] = c + d * resistance
+            } else {
+                next[axis] = c + d
+            }
+        }
+        return next
+    }
+
+    private func cancelAllAnimations() {
+        wheelZoomActive = false
+        springActive = false
+        mouseCoastActive = false
+        springLogZoomVelocity = 0.0
+        springOffsetVelocity = .zero
+        dragVelocity = .zero
+    }
+
+    private func startSpring(toZoom targetZ: Double, toOffset targetOff: SIMD2<Double>) {
+        wheelZoomActive = false
+        mouseCoastActive = false
+        springTargetZoom = min(max(targetZ, minZoom), maxZoom)
+        springTargetOffset = targetOff
+        springActive = true
+        wakeDisplayLink()
+    }
+
+    private func snapBackIfNeeded(focalPoint: SIMD2<Double> = .zero) {
+        let targetZ = min(max(zoom, minZoom), maxZoom)
+        var projectedOff = offset
+        if abs(targetZ - zoom) > 1e-5 {
+            if zoom < minZoom {
+                projectedOff = .zero
+            } else {
+                projectedOff = focalPoint - (focalPoint - offset) * (targetZ / zoom)
+            }
+        }
+        let clampedOff = (targetZ <= minZoom + 1e-5) ? .zero : clampedOffset(for: projectedOff, atZoom: targetZ)
+
+        let zoomDiff = abs(zoom - targetZ)
+        let offDiff = simd_length(offset - clampedOff)
+        if zoomDiff > 1e-4 || offDiff > 0.25 {
+            startSpring(toZoom: targetZ, toOffset: clampedOff)
+        }
+    }
+
+    // MARK: - 1) Trackpad Pinch-to-Zoom (iPhone Photos 120Hz Direct Manipulation + Spring Bounce)
+    override func magnify(with event: NSEvent) {
+        guard currentTexture != nil else { return }
+        let focal = viewCenteredPoint(from: event)
+        lastPinchFocalPoint = focal
+
+        if event.phase == .began || !isPinching {
+            cancelAllAnimations()
+            isPinching = true
+            pinchRawZoom = inverseRubberBandZoom(from: zoom)
+        }
+
+        if event.phase == .began || event.phase == .changed || event.phase == [] {
+            let step = max(0.12, 1.0 + Double(event.magnification))
+            pinchRawZoom *= step
+            let newZoom = rubberBandZoom(from: pinchRawZoom)
+
+            offset = focal - (focal - offset) * (newZoom / zoom)
+            zoom = newZoom
+
+            renderSingleFrame()
+            notifyHUD()
+        }
+
+        if event.phase == .ended || event.phase == .cancelled {
+            isPinching = false
+            snapBackIfNeeded(focalPoint: focal)
+        }
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        guard currentTexture != nil else { return }
+        let focal = viewCenteredPoint(from: event)
+        toggleQuickZoom(at: focal)
+    }
+
+    // MARK: - 2) Command + Scroll Wheel Zoom & Two-Finger Trackpad Pan
+    override func scrollWheel(with event: NSEvent) {
+        guard currentTexture != nil else { return }
+        let isCmdPressed = event.modifierFlags.contains(.command)
+
+        if isCmdPressed {
+            if event.momentumPhase != [] { return }
+
+            let focal = viewCenteredPoint(from: event)
+            let isRealTrackpadGesture = event.hasPreciseScrollingDeltas && event.phase != []
+
+            if isRealTrackpadGesture {
+                cancelAllAnimations()
+                let dy = Double(event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY)
+                let factor = exp(dy * 0.0075)
+                let newZoom = min(max(zoom * factor, minZoom), maxZoom)
+                var nextOffset = focal - (focal - offset) * (newZoom / zoom)
+                if newZoom < zoom {
+                    nextOffset = clampedOffset(for: nextOffset, atZoom: newZoom)
+                }
+                zoom = newZoom
+                offset = nextOffset
+                renderSingleFrame()
+                notifyHUD()
+            } else {
+                let rawDeltaY = Double(event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY)
+                if abs(rawDeltaY) < 1e-5 { return }
+
+                let zoomStepFactor: Double
+                if event.hasPreciseScrollingDeltas {
+                    let clampedPts = min(max(rawDeltaY, -120.0), 120.0)
+                    zoomStepFactor = exp(clampedPts * 0.0085)
+                } else {
+                    var lines = rawDeltaY
+                    if abs(lines) < 0.75 {
+                        let rawFine = Double(event.isDirectionInvertedFromDevice ? -event.deltaY : event.deltaY)
+                        let sign = rawDeltaY >= 0 ? 1.0 : -1.0
+                        lines = sign * max(abs(lines), min(abs(rawFine) * 2.5, 1.0))
+                    }
+                    let clampedLines = min(max(lines, -6.0), 6.0)
+                    zoomStepFactor = pow(1.22, clampedLines)
+                }
+
+                if !wheelZoomActive {
+                    springActive = false
+                    mouseCoastActive = false
+                    wheelTargetZoom = min(max(zoom, minZoom), maxZoom)
+                    wheelZoomActive = true
+                }
+
+                wheelAnchorPoint = focal
+                wheelTargetZoom = min(max(wheelTargetZoom * zoomStepFactor, minZoom), maxZoom)
+                wakeDisplayLink()
+            }
+            return
+        }
+
+        // Non-Command Scroll: Panning
+        let dx = Double(event.scrollingDeltaX)
+        let dy = Double(event.scrollingDeltaY)
+
+        if isPinching {
+            if event.momentumPhase == [] {
+                offset.x += dx
+                offset.y += dy
+                renderSingleFrame()
+            }
+            return
+        }
+
+        guard zoom > 1.001 else { return }
+
+        if event.hasPreciseScrollingDeltas && (event.phase != [] || event.momentumPhase != []) {
+            if event.phase == .began {
+                isTrackpadPanning = true
+                cancelAllAnimations()
+            }
+
+            if event.phase == .began || event.phase == .changed {
+                offset = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
+                renderSingleFrame()
+            } else if event.momentumPhase == .began || event.momentumPhase == .changed {
+                let next = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
+                offset = next
+                let lim = maxAllowedOffset(atZoom: zoom)
+                let overshoot = max(max(0.0, abs(offset.x) - lim.x), max(0.0, abs(offset.y) - lim.y))
+                if overshoot > 36.0 {
+                    snapBackIfNeeded()
+                    return
+                }
+                renderSingleFrame()
+            }
+
+            if event.phase == .ended || event.phase == .cancelled {
+                isTrackpadPanning = false
+                if event.momentumPhase == [] {
+                    snapBackIfNeeded()
+                }
+            }
+            if event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                snapBackIfNeeded()
+            }
+        } else {
+            cancelAllAnimations()
+            let scale = event.hasPreciseScrollingDeltas ? 1.0 : 28.0
+            let delta = SIMD2<Double>(dx * scale, dy * scale)
+            offset = clampedOffset(for: offset + delta, atZoom: zoom)
+            renderSingleFrame()
+        }
+    }
+
+    // MARK: - 3) Mouse Left-Click Drag Pan & Double-Click 1:1 Toggle
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let local = convert(event.locationInWindow, from: nil)
+
+        // Top 52pt titlebar/header zone behaves like a native macOS/Windows titlebar:
+        // Double-click zooms the window to fill the screen (never zooms the photo!), single-drag moves the window.
+        if local.y < 52.0 {
+            if event.clickCount == 2 {
+                window?.zoom(nil)
+            } else {
+                window?.performDrag(with: event)
+            }
+            return
+        }
+
+        guard currentTexture != nil else { return }
+        if event.clickCount == 2 {
+            let focal = viewCenteredPoint(from: event)
+            toggleQuickZoom(at: focal)
+            return
+        }
+
+        guard zoom > 1.001 else { return }
+        cancelAllAnimations()
+        isMouseDragging = true
+        lastDragPoint = viewCenteredPoint(from: event)
+        lastDragTimestamp = event.timestamp
+        dragVelocity = .zero
+        NSCursor.closedHand.set()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isMouseDragging, currentTexture != nil else { return }
+        let pt = viewCenteredPoint(from: event)
+        let delta = pt - lastDragPoint
+        let dt = max(1.0 / 240.0, event.timestamp - lastDragTimestamp)
+
+        let instVel = delta / dt
+        dragVelocity = dragVelocity * 0.4 + instVel * 0.6
+
+        lastDragPoint = pt
+        lastDragTimestamp = event.timestamp
+
+        offset = applyPanDeltaWithRubberBand(delta, to: offset, atZoom: zoom)
+        renderSingleFrame()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isMouseDragging else { return }
+        isMouseDragging = false
+        NSCursor.arrow.set()
+
+        let timeSinceLastMove = event.timestamp - lastDragTimestamp
+        let lim = maxAllowedOffset(atZoom: zoom)
+        let isOutOfBounds = abs(offset.x) > lim.x + 0.5 || abs(offset.y) > lim.y + 0.5
+
+        if isOutOfBounds {
+            snapBackIfNeeded()
+        } else if timeSinceLastMove < 0.06 && simd_length(dragVelocity) > 140.0 {
+            mouseCoastActive = true
+            wakeDisplayLink()
+        }
+    }
+
+    private func toggleQuickZoom(at focal: SIMD2<Double>) {
+        let target1x = max(2.0, nativePixelZoom)
+        if zoom < min(1.15, target1x * 0.85) {
+            let projected = focal - (focal - offset) * (target1x / zoom)
+            let clamped = clampedOffset(for: projected, atZoom: target1x)
+            startSpring(toZoom: target1x, toOffset: clamped)
+        } else {
+            startSpring(toZoom: 1.0, toOffset: .zero)
+        }
+    }
+
+    // MARK: - Keyboard Shortcuts
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 123: // Left Arrow
+            onNavigateDelta?(-1)
+            return
+        case 124: // Right Arrow
+            onNavigateDelta?(1)
+            return
+        default:
+            break
+        }
+        guard let chars = event.charactersIgnoringModifiers?.lowercased() else {
+            super.keyDown(with: event)
+            return
+        }
+        switch chars {
+        case "h":
+            toggleHDRMode()
+        case "e":
+            onOpenInCameraRaw?()
+        case "0":
+            zoomToFitAnimated()
+        case "1":
+            zoomToNative1xAnimated()
+        case " ":
+            toggleQuickZoom(at: .zero)
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    // MARK: - Drag & Drop Support
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !extractDroppedURLs(from: sender).isEmpty {
+            return .copy
+        }
+        return []
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = extractDroppedURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        onFilesDropped?(urls)
+        return true
+    }
+
+    private func extractDroppedURLs(from sender: NSDraggingInfo) -> [URL] {
+        guard let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] else {
+            return []
+        }
+        return urls
+    }
+
+    // MARK: - 120Hz Physics Step & Render Loop
+    @objc private func displayLinkTick(_ link: CADisplayLink) {
+        let now = link.targetTimestamp
+        var dt = now - lastFrameTimestamp
+        lastFrameTimestamp = now
+        if dt <= 0 || dt > 0.1 { dt = 1.0 / 120.0 }
+
+        var keepAlive = false
+
+        if imageOpacity < 0.999 {
+            imageOpacity = min(1.0, imageOpacity + Float(dt * 9.0))
+            keepAlive = true
+        } else {
+            imageOpacity = 1.0
+        }
+
+        if abs(hdrMixCurrent - hdrMixTarget) > 0.001 {
+            let alpha = Float(1.0 - exp(-8.0 * dt))
+            hdrMixCurrent += (hdrMixTarget - hdrMixCurrent) * alpha
+            keepAlive = true
+        } else {
+            hdrMixCurrent = hdrMixTarget
+            if !hdrEnabled {
+                // Once SDR transition finishes, release hardware XDR backlight boost cleanly back to SDR 1.0x
+                syncLayerHardwareEDRState(engageXDR: false)
+            }
+        }
+
+        if hdrRampHoldTimer > 0 {
+            hdrRampHoldTimer -= dt
+            keepAlive = true
+        }
+
+        if wheelZoomActive {
+            let currentLog = log(max(zoom, 1e-4))
+            let targetLog = log(max(wheelTargetZoom, 1e-4))
+            let diff = targetLog - currentLog
+
+            if abs(diff) < 0.00025 {
+                let nextZoom = wheelTargetZoom
+                var nextOffset = wheelAnchorPoint - (wheelAnchorPoint - offset) * (nextZoom / zoom)
+                nextOffset = clampedOffset(for: nextOffset, atZoom: nextZoom)
+                zoom = nextZoom
+                offset = nextOffset
+                wheelZoomActive = false
+            } else {
+                let alpha = 1.0 - exp(-24.0 * dt)
+                let nextZoom = exp(currentLog + diff * alpha)
+                var nextOffset = wheelAnchorPoint - (wheelAnchorPoint - offset) * (nextZoom / zoom)
+                nextOffset = clampedOffset(for: nextOffset, atZoom: nextZoom)
+                zoom = nextZoom
+                offset = nextOffset
+                keepAlive = true
+            }
+        }
+
+        if springActive {
+            let omega = 22.0
+            let expTerm = exp(-omega * dt)
+
+            let curLog = log(max(zoom, 1e-4))
+            let tgtLog = log(max(springTargetZoom, 1e-4))
+            let x0 = curLog - tgtLog
+            let v0 = springLogZoomVelocity
+            let x1 = (x0 + (v0 + omega * x0) * dt) * expTerm
+            let v1 = (v0 - omega * (v0 + omega * x0) * dt) * expTerm
+            zoom = exp(tgtLog + x1)
+            springLogZoomVelocity = v1
+
+            let p0 = offset - springTargetOffset
+            let pv0 = springOffsetVelocity
+            let p1 = (p0 + (pv0 + omega * p0) * dt) * expTerm
+            let pv1 = (pv0 - omega * (pv0 + omega * p0) * dt) * expTerm
+            offset = springTargetOffset + p1
+            springOffsetVelocity = pv1
+
+            if abs(x1) < 0.0002 && abs(v1) < 0.002 && simd_length(p1) < 0.15 && simd_length(pv1) < 1.0 {
+                zoom = springTargetZoom
+                offset = springTargetOffset
+                springLogZoomVelocity = 0.0
+                springOffsetVelocity = .zero
+                springActive = false
+            } else {
+                keepAlive = true
+            }
+        }
+
+        if mouseCoastActive {
+            let decay = exp(-6.5 * dt)
+            offset = applyPanDeltaWithRubberBand(dragVelocity * dt, to: offset, atZoom: zoom)
+            dragVelocity *= decay
+
+            let lim = maxAllowedOffset(atZoom: zoom)
+            let overshoot = max(max(0.0, abs(offset.x) - lim.x), max(0.0, abs(offset.y) - lim.y))
+            if overshoot > 28.0 {
+                mouseCoastActive = false
+                snapBackIfNeeded()
+                keepAlive = true
+            } else if simd_length(dragVelocity) < 18.0 {
+                mouseCoastActive = false
+                if overshoot > 0.25 {
+                    snapBackIfNeeded()
+                    keepAlive = true
+                }
+            } else {
+                keepAlive = true
+            }
+        }
+
+        renderSingleFrame()
+        notifyHUD()
+
+        if !keepAlive && !isPinching && !isMouseDragging && !isTrackpadPanning {
+            link.isPaused = true
+        }
+    }
+
+    // MARK: - Pure GPU Single-Quad Render
+    func renderSingleFrame() {
+        guard let metalLayer = metalLayer,
+              bounds.width > 1, bounds.height > 1 else { return }
+
+        guard let drawable = metalLayer.nextDrawable(),
+              let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = drawable.texture
+        passDesc.colorAttachments[0].loadAction = .clear
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0.008, green: 0.008, blue: 0.009, alpha: 1.0)
+        passDesc.colorAttachments[0].storeAction = .store
+
+        if let tex = currentTexture,
+           let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) {
+            let vw = max(1.0, Double(bounds.width))
+            let vh = max(1.0, Double(bounds.height))
+            let dispW = imageWidth * fitScale * zoom
+            let dispH = imageHeight * fitScale * zoom
+
+            let uMin = 0.5 - (vw * 0.5 + offset.x) / dispW
+            let uMax = 0.5 + (vw * 0.5 - offset.x) / dispW
+            let vMin = 0.5 - (vh * 0.5 + offset.y) / dispH
+            let vMax = 0.5 + (vh * 0.5 - offset.y) / dispH
+
+            let texW = Double(tex.width)
+            let texH = Double(tex.height)
+            let texScaleRatio = imageWidth / max(1.0, texW)
+            let screenPxPerTexel = Float(fitScale * zoom * backingScale * texScaleRatio)
+            let vpSizePx = SIMD2<Float>(Float(metalLayer.drawableSize.width), Float(metalLayer.drawableSize.height))
+            let topGlassPx = Float(72.0 * backingScale) // Seamless progressive frosted glass canopy across top 72pt
+
+            var uniforms = ViewerUniforms(
+                uvOrigin: SIMD2<Float>(Float(uMin), Float(vMin)),
+                uvSpan: SIMD2<Float>(Float(uMax - uMin), Float(vMax - vMin)),
+                texSize: SIMD2<Float>(Float(texW), Float(texH)),
+                viewportSizePx: vpSizePx,
+                screenPixelsPerTexel: screenPxPerTexel,
+                hdrMix: hdrMixCurrent,
+                imageOpacity: imageOpacity,
+                topEdgeGlassPx: topGlassPx
+            )
+
+            encoder.setRenderPipelineState(pipelineState)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<ViewerUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ViewerUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(tex, index: 0)
+            encoder.setFragmentSamplerState(trilinearAnisoSampler, index: 0)
+            encoder.setFragmentSamplerState(linearZeroMipSampler, index: 1)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+        } else if let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) {
+            encoder.endEncoding()
+        }
+
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+
+    private func notifyHUD() {
+        let liveEDR = Float(window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let state = CanvasHUDState(
+            hasPhoto: currentTexture != nil,
+            fileName: currentFileName,
+            pixelWidth: Int(round(imageWidth)),
+            pixelHeight: Int(round(imageHeight)),
+            isPreviewDecoding: isPreviewDecoding,
+            isRAW: isRAWPhoto,
+            hdrEnabled: hdrEnabled,
+            peakHDR: peakHDRLuminance,
+            screenEDR: liveEDR,
+            zoomRelativeToFit: zoom,
+            zoomRelativeToNativePixel: zoom / max(1e-6, nativePixelZoom)
+        )
+        onHUDUpdate?(state)
+    }
+}

@@ -1,0 +1,9 @@
+# Build artifacts
+*.app/
+.build/
+.swiftpm/
+*.dSYM/
+
+# macOS metadata
+.DS_Store
+._*
