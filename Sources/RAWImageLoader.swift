@@ -171,9 +171,12 @@ final class RAWImageLoader: @unchecked Sendable {
 
             let (_, _, cameraModel) = self.readMetadata(url: url)
             let start = CFAbsoluteTimeGetCurrent()
+            let rawFilter = looksLikeRAW ? CIRAWFilter(imageURL: url) : nil
             guard let (fullCI, isRAWDecoded, reportedHeadroom) = try? self.buildFullPixelHDRCIImage(
                 url: url,
-                preferRAW: looksLikeRAW
+                preferRAW: looksLikeRAW,
+                rawFilter: rawFilter,
+                scaleFactor: 1.0
             ) else { return }
 
             self.lock.lock()
@@ -185,7 +188,11 @@ final class RAWImageLoader: @unchecked Sendable {
                 fullCI,
                 generateMipmaps: true,
                 measurePeak: true
-            ) else { return }
+            ) else {
+                self.ciContext.clearCaches()
+                return
+            }
+            self.ciContext.clearCaches()
 
             let measuredPeak = rendered.peakLuminance
             let effectiveHeadroom: Float
@@ -254,9 +261,11 @@ final class RAWImageLoader: @unchecked Sendable {
             }
 
             let (metaWidth, metaHeight, cameraModel) = self.readMetadata(url: url)
+            // 同一次打开里先取预览、再取全像素，避免 CIRAWFilter 把同一张 RAW 解两遍。
+            let rawFilter = looksLikeRAW ? CIRAWFilter(imageURL: url) : nil
 
             // STAGE 1: Fast embedded preview (< 15ms) while immediately requesting XDR panel ramp for RAW
-            if looksLikeRAW, let previewCI = self.extractFastPreview(url: url), self.isCurrent(gen) {
+            if looksLikeRAW, let previewCI = self.extractFastPreview(url: url, rawFilter: rawFilter), self.isCurrent(gen) {
                 if let previewTex = try? self.renderCIImageToTexture(
                     previewCI,
                     generateMipmaps: true,
@@ -291,7 +300,9 @@ final class RAWImageLoader: @unchecked Sendable {
             do {
                 let (fullCI, isRAWDecoded, reportedHeadroom) = try self.buildFullPixelHDRCIImage(
                     url: url,
-                    preferRAW: looksLikeRAW
+                    preferRAW: looksLikeRAW,
+                    rawFilter: rawFilter,
+                    scaleFactor: 1.0
                 )
                 guard self.isCurrent(gen) else { return }
 
@@ -331,8 +342,11 @@ final class RAWImageLoader: @unchecked Sendable {
                     decodeMilliseconds: fullElapsed
                 )
                 self.storeCachedPhoto(photo, keeping: keepSet)
+                // 纹理已经进 GPU，立刻丢掉 Core Image 中间表面，避免峰值过后还挂着可回收大图。
+                self.ciContext.clearCaches()
                 onFullPixel(.success(photo))
             } catch {
+                self.ciContext.clearCaches()
                 guard self.isCurrent(gen) else { return }
                 onFullPixel(.failure(error))
             }
@@ -381,8 +395,8 @@ final class RAWImageLoader: @unchecked Sendable {
         return (w, h, model)
     }
 
-    private func extractFastPreview(url: URL) -> CIImage? {
-        if let rawFilter = CIRAWFilter(imageURL: url),
+    private func extractFastPreview(url: URL, rawFilter: CIRAWFilter?) -> CIImage? {
+        if let rawFilter = rawFilter,
            var preview = rawFilter.previewImage,
            preview.extent.width > 64 && preview.extent.height > 64 {
             // CIRAWFilter.previewImage returns the unrotated sensor-orientation embedded JPEG!
@@ -414,10 +428,15 @@ final class RAWImageLoader: @unchecked Sendable {
         return CIImage(cgImage: cgThumb)
     }
 
-    private func buildFullPixelHDRCIImage(url: URL, preferRAW: Bool) throws -> (CIImage, Bool, Float) {
+    private func buildFullPixelHDRCIImage(
+        url: URL,
+        preferRAW: Bool,
+        rawFilter: CIRAWFilter?,
+        scaleFactor: Float
+    ) throws -> (CIImage, Bool, Float) {
         // Path A: Native Apple RAW Engine (CIRAWFilter) at 100% Full Sensor Pixels + Maximum EDR Headroom (2.0)
-        if preferRAW, let rawFilter = CIRAWFilter(imageURL: url) {
-            rawFilter.scaleFactor = 1.0                // 100% Full native sensor resolution!
+        if preferRAW, let rawFilter = rawFilter ?? CIRAWFilter(imageURL: url) {
+            rawFilter.scaleFactor = scaleFactor
             rawFilter.isDraftModeEnabled = false       // Full precision demosaic
             rawFilter.isGamutMappingEnabled = true
             rawFilter.extendedDynamicRangeAmount = 2.0 // Maximum extended dynamic range sensor highlights (> 1.0 .. ~6.0+)
