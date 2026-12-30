@@ -5,30 +5,51 @@ import ImageIO
 struct MediaSource: Hashable, Sendable {
     enum Kind: Hashable, Sendable {
         case sdCard(volumeURL: URL)
+        case externalDrive(volumeURL: URL)
         case localFolder
     }
 
     let id: String
     let displayName: String
-    let browseRootURL: URL   // e.g. /Volumes/SAMSUNG_64G/DCIM or a local root folder
+    let browseRootURL: URL   // e.g. /Volumes/SONY A7M2/DCIM, /Volumes/MyPhotoSSD, or a local root folder
     let kind: Kind
 
     var isRemovableVolume: Bool {
-        if case .sdCard = kind { return true }
-        return false
+        switch kind {
+        case .sdCard, .externalDrive: return true
+        case .localFolder: return false
+        }
     }
 
     var ejectVolumeURL: URL? {
-        if case .sdCard(let vol) = kind { return vol }
-        return nil
+        switch kind {
+        case .sdCard(let vol), .externalDrive(let vol): return vol
+        case .localFolder: return nil
+        }
+    }
+
+    var badgePrefix: String {
+        switch kind {
+        case .sdCard: return "SD 卡 · "
+        case .externalDrive: return "硬盘 · "
+        case .localFolder: return "目录 · "
+        }
+    }
+
+    var quickButtonTitle: String {
+        switch kind {
+        case .sdCard: return "读取 SD 卡：\(displayName)"
+        case .externalDrive: return "读取移动硬盘：\(displayName)"
+        case .localFolder: return "打开目录：\(displayName)"
+        }
     }
 }
 
 struct PhotoFolderItem: Hashable, Sendable {
     let url: URL
     let rawFolderName: String
-    let displayTitle: String   // e.g. "2026-12-26" for Sony "11661226", or normal folder name
-    let subtitle: String?      // e.g. "11661226" when parsed as Sony date folder
+    let displayTitle: String   // e.g. "2026-12-26", "京都清水寺 / RAW", "100NCZ_8", or album name
+    let subtitle: String?      // e.g. "11661226", "2026/日本行 · ARW", "NEF · 2026-10-12"
     let photoCount: Int
     let sortKey: String
     let modificationDate: Date
@@ -46,11 +67,9 @@ enum SonyFolderParser {
             let day = Int(String(chars[6..<8])) ?? 0
 
             if (1...12).contains(month) && (1...31).contains(day) {
-                // Resolve decade cleanly against current year / modification date
                 let cal = Calendar.current
                 let refYear = cal.component(.year, from: fallbackDate)
                 let currentYear = cal.component(.year, from: Date())
-                // Pick the year ending in `yearDigit` closest to the valid reference window (2015..currentYear+1)
                 let baseDecade = (min(max(refYear, 2015), currentYear + 1) / 10) * 10
                 var candidates = [baseDecade - 10 + yearDigit, baseDecade + yearDigit, baseDecade + 10 + yearDigit]
                 candidates = candidates.filter { $0 >= 2010 && $0 <= currentYear + 1 }
@@ -65,10 +84,136 @@ enum SonyFolderParser {
     }
 }
 
+enum UniversalPhotoFolderFormatter {
+    private static let genericContainerNames: Set<String> = [
+        "raw", "raws", "arw", "nef", "raf", "cr2", "cr3", "dng", "orf", "rw2",
+        "originals", "original", "photo", "photos", "dcim", "原图", "底片", "原始"
+    ]
+
+    /// Formats any discovered RAW/photo leaf directory into a clean title, ancestor/format subtitle,
+    /// and accurate chronological sortKey across Sony, Nikon, Fujifilm, Canon, Leica, and custom HDD archives.
+    static func format(
+        folderURL: URL,
+        relativeComponents: [String],
+        dominantExtension: String?,
+        latestPhotoDate: Date
+    ) -> (title: String, subtitle: String?, sortKey: String) {
+        let folderName = folderURL.lastPathComponent
+        let extBadge = dominantExtension?.uppercased()
+
+        // 1) Sony 8-digit DCF date folder (e.g. 11661226 -> "2026-12-26")
+        let sonyParsed = SonyFolderParser.parse(folderName: folderName, fallbackDate: latestPhotoDate)
+        if let sonyCode = sonyParsed.subtitle {
+            let ancestors = Array(relativeComponents.dropLast())
+            let subtitle: String
+            if ancestors.isEmpty {
+                subtitle = sonyCode
+            } else {
+                let prefix = compactBreadcrumb(ancestors)
+                subtitle = "\(prefix) · \(sonyCode)"
+            }
+            return (sonyParsed.title, subtitle, sonyParsed.sortKey)
+        }
+
+        // 2) Generic container disambiguation (e.g. ".../京都清水寺/RAW/*.ARW" -> title "京都清水寺 / RAW")
+        let displayTitle: String
+        let ancestorSlice: [String]
+        if genericContainerNames.contains(folderName.lowercased()), relativeComponents.count >= 2 {
+            let parentName = relativeComponents[relativeComponents.count - 2]
+            displayTitle = "\(parentName) / \(folderName)"
+            ancestorSlice = Array(relativeComponents.dropLast(2))
+        } else {
+            displayTitle = folderName
+            ancestorSlice = Array(relativeComponents.dropLast())
+        }
+
+        // 3) Build concise subtitle (relative path breadcrumb + RAW format badge or shoot date)
+        var subtitleParts: [String] = []
+        if !ancestorSlice.isEmpty {
+            subtitleParts.append(compactBreadcrumb(ancestorSlice))
+        }
+        if let badge = extBadge, !badge.isEmpty {
+            subtitleParts.append(badge)
+        }
+        if subtitleParts.count < 2, latestPhotoDate > Date(timeIntervalSince1970: 946_684_800) {
+            subtitleParts.append(formatShortDate(latestPhotoDate))
+        }
+        let subtitle: String? = subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")
+
+        // 4) Chronological sortKey: explicit date in folder name (or parent if generic) > latest photo timestamp
+        let explicitDateKey = extractExplicitDateKey(from: displayTitle)
+            ?? extractExplicitDateKey(from: relativeComponents.joined(separator: "/"))
+        let timestampKey = formatTimestampSortKey(latestPhotoDate)
+        let primaryDateKey = explicitDateKey ?? timestampKey
+        let sortKey = "\(primaryDateKey)_\(displayTitle.lowercased())"
+
+        return (displayTitle, subtitle, sortKey)
+    }
+
+    private static func compactBreadcrumb(_ components: [String]) -> String {
+        if components.count <= 2 {
+            return components.joined(separator: "/")
+        }
+        return "…/" + components.suffix(2).joined(separator: "/")
+    }
+
+    private static func formatShortDate(_ date: Date) -> String {
+        let cal = Calendar(identifier: .gregorian)
+        let c = cal.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 2000, c.month ?? 1, c.day ?? 1)
+    }
+
+    private static func formatTimestampSortKey(_ date: Date) -> String {
+        let cal = Calendar(identifier: .gregorian)
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        return String(
+            format: "%04d%02d%02d_%02d%02d%02d",
+            c.year ?? 1970, c.month ?? 1, c.day ?? 1,
+            c.hour ?? 0, c.minute ?? 0, c.second ?? 0
+        )
+    }
+
+    /// Extracts YYYYMMDD from common folder names like "2026-05-01 杭州", "2025.11.15", or "20260430_Tokyo".
+    private static func extractExplicitDateKey(from text: String) -> String? {
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        guard let regex = try? NSRegularExpression(pattern: "(20\\d{2})[-._/年]?(0[1-9]|1[0-2])[-._/月]?(0[1-9]|[12]\\d|3[01])") else {
+            return nil
+        }
+        guard let match = regex.firstMatch(in: text, options: [], range: range), match.numberOfRanges == 4 else {
+            return nil
+        }
+        let y = ns.substring(with: match.range(at: 1))
+        let m = ns.substring(with: match.range(at: 2))
+        let d = ns.substring(with: match.range(at: 3))
+        return "\(y)\(m)\(d)_999999"
+    }
+}
+
 final class SDCardManager {
     private let scanQueue = DispatchQueue(label: "com.hendrix.rawhdrviewer.sdscan", qos: .userInitiated)
     private var mountObservers: [NSObjectProtocol] = []
     var onVolumesChanged: (() -> Void)?
+
+    /// Known OS, camera video-metadata, and developer junk directories pruned during recursive discovery.
+    private static let ignoredDirectoryNames: Set<String> = [
+        "system volume information",
+        "$recycle.bin",
+        "avf_info",
+        "private",
+        "mp_root",
+        "misc",
+        "backups.backupdb",
+        "node_modules",
+        "deriveddata",
+        ".build",
+        "library",
+        "applications",
+        "__macosx",
+        "lost+found",
+        "trash",
+        "trashes"
+    ]
 
     init() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -86,7 +231,7 @@ final class SDCardManager {
         for obs in mountObservers { nc.removeObserver(obs) }
     }
 
-    /// Detects mounted camera SD / CFexpress cards (any external/removable volume containing a DCIM folder).
+    /// Detects ALL mounted camera SD/CFexpress cards (Sony, Nikon, Fuji, Canon, etc.) AND external SSDs/HDDs.
     func detectMountedCameraVolumes() -> [MediaSource] {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [
@@ -94,93 +239,217 @@ final class SDCardManager {
             .volumeIsInternalKey,
             .volumeIsRemovableKey,
             .volumeIsEjectableKey,
-            .volumeIsLocalKey
+            .volumeIsLocalKey,
+            .volumeIsBrowsableKey
         ]
         guard let mounted = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else {
             return []
         }
 
-        var results: [MediaSource] = []
+        var sdCards: [MediaSource] = []
+        var externalDrives: [MediaSource] = []
+
         for volURL in mounted {
             let path = volURL.path
-            if path == "/" || path.hasPrefix("/System") || path.hasPrefix("/Volumes/Recovery") {
-                continue
-            }
-            let dcimURL = volURL.appendingPathComponent("DCIM", isDirectory: true)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: dcimURL.path, isDirectory: &isDir), isDir.boolValue else {
+            if path == "/" || path.hasPrefix("/System") || path.hasPrefix("/Volumes/Recovery") || path.contains("Simulator") {
                 continue
             }
             let vals = try? volURL.resourceValues(forKeys: Set(keys))
+            if vals?.volumeIsBrowsable == false {
+                continue
+            }
+            let isInternal = vals?.volumeIsInternal ?? false
+            let isRemovable = vals?.volumeIsRemovable ?? false
+            let isEjectable = vals?.volumeIsEjectable ?? false
+            // Accept any external drive (!isInternal) OR removable/ejectable built-in SDXC card reader
+            guard !isInternal || isRemovable || isEjectable else {
+                continue
+            }
+
             let name = vals?.volumeName ?? volURL.lastPathComponent
-            results.append(MediaSource(
-                id: "sd:\(volURL.path)",
-                displayName: name,
-                browseRootURL: dcimURL,
-                kind: .sdCard(volumeURL: volURL)
-            ))
-        }
-        return results.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-    }
-
-    /// Scans a root folder (such as `/Volumes/SAMSUNG_64G/DCIM` or any user archive directory) for photo subfolders.
-    func scanFolders(in rootURL: URL, newestFirst: Bool, completion: @escaping @Sendable ([PhotoFolderItem]) -> Void) {
-        scanQueue.async {
-            let fm = FileManager.default
-            var folders: [PhotoFolderItem] = []
-
-            let directScan = RAWImageLoader.scanFolderForPhotos(folderURL: rootURL)
-            if !directScan.urls.isEmpty {
-                let modDate = (try? rootURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
-                folders.append(PhotoFolderItem(
-                    url: rootURL,
-                    rawFolderName: rootURL.lastPathComponent,
-                    displayTitle: rootURL.lastPathComponent,
-                    subtitle: "当前目录",
-                    photoCount: directScan.urls.count,
-                    sortKey: "00000000_root",
-                    modificationDate: modDate
+            let dcimURL = volURL.appendingPathComponent("DCIM", isDirectory: true)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dcimURL.path, isDirectory: &isDir), isDir.boolValue {
+                sdCards.append(MediaSource(
+                    id: "sd:\(volURL.path)",
+                    displayName: name,
+                    browseRootURL: dcimURL,
+                    kind: .sdCard(volumeURL: volURL)
+                ))
+            } else {
+                externalDrives.append(MediaSource(
+                    id: "ext:\(volURL.path)",
+                    displayName: name,
+                    browseRootURL: volURL,
+                    kind: .externalDrive(volumeURL: volURL)
                 ))
             }
+        }
 
-            if let entries = try? fm.contentsOfDirectory(
-                at: rootURL,
-                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .creationDateKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                for entry in entries {
-                    let vals = try? entry.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .creationDateKey])
-                    guard vals?.isDirectory == true else { continue }
+        let byName: (MediaSource, MediaSource) -> Bool = {
+            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+        }
+        return sdCards.sorted(by: byName) + externalDrives.sorted(by: byName)
+    }
 
-                    let scanned = RAWImageLoader.scanFolderForPhotos(folderURL: entry)
-                    guard !scanned.urls.isEmpty else { continue }
-
-                    let fallbackDate = vals?.creationDate ?? vals?.contentModificationDate ?? Date()
-                    let parsed = SonyFolderParser.parse(folderName: entry.lastPathComponent, fallbackDate: fallbackDate)
-                    folders.append(PhotoFolderItem(
-                        url: entry,
-                        rawFolderName: entry.lastPathComponent,
-                        displayTitle: parsed.title,
-                        subtitle: parsed.subtitle,
-                        photoCount: scanned.urls.count,
-                        sortKey: parsed.sortKey,
-                        modificationDate: vals?.contentModificationDate ?? fallbackDate
-                    ))
-                }
-            }
-
-            folders.sort { lhs, rhs in
-                if newestFirst {
-                    return lhs.sortKey.localizedStandardCompare(rhs.sortKey) == .orderedDescending
-                } else {
-                    return lhs.sortKey.localizedStandardCompare(rhs.sortKey) == .orderedAscending
-                }
-            }
-
+    /// Universal arbitrary-depth leaf-up RAW folder discovery algorithm:
+    /// Walks any SD card (Sony/Nikon/Fuji/Canon/Leica), external SSD/HDD, or local archive up to `maxDepth`,
+    /// locates every directory directly containing RAW photos, and surfaces those parent folders for rapid switching.
+    /// Falls back cleanly to standard image folders if no RAW files exist anywhere under `rootURL`.
+    func scanFolders(
+        in rootURL: URL,
+        newestFirst: Bool,
+        maxDepth: Int = 8,
+        completion: @escaping @Sendable ([PhotoFolderItem]) -> Void
+    ) {
+        scanQueue.async {
+            let folders = Self.discoverPhotoFoldersSync(in: rootURL, newestFirst: newestFirst, maxDepth: maxDepth)
             DispatchQueue.main.async {
                 completion(folders)
             }
         }
+    }
+
+    static func discoverPhotoFoldersSync(
+        in rootURL: URL,
+        newestFirst: Bool,
+        maxDepth: Int = 8,
+        maxDirectoriesVisited: Int = 4000
+    ) -> [PhotoFolderItem] {
+        let fm = FileManager.default
+        let resourceKeys: [URLResourceKey] = [
+            .isDirectoryKey,
+            .isRegularFileKey,
+            .isPackageKey,
+            .isSymbolicLinkKey,
+            .contentModificationDateKey,
+            .creationDateKey
+        ]
+
+        var rawFolders: [PhotoFolderItem] = []
+        var fallbackFolders: [PhotoFolderItem] = []
+
+        // Iterative BFS queue: (directoryURL, relativePathComponentsFromRoot, depth)
+        var queue: [(url: URL, rel: [String], depth: Int)] = [(rootURL, [], 0)]
+        var head = 0
+        var visitedCount = 0
+
+        while head < queue.count && visitedCount < maxDirectoriesVisited {
+            let current = queue[head]
+            head += 1
+            visitedCount += 1
+
+            guard let entries = try? fm.contentsOfDirectory(
+                at: current.url,
+                includingPropertiesForKeys: resourceKeys,
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+
+            var rawCount = 0
+            var rawExtCounts: [String: Int] = [:]
+            var latestRawDate = Date.distantPast
+
+            var fallbackCount = 0
+            var fallbackExtCounts: [String: Int] = [:]
+            var latestFallbackDate = Date.distantPast
+
+            var childDirs: [(url: URL, name: String)] = []
+
+            for entry in entries {
+                let name = entry.lastPathComponent
+                if name.hasPrefix(".") { continue }
+
+                let vals = try? entry.resourceValues(forKeys: Set(resourceKeys))
+                if vals?.isSymbolicLink == true { continue }
+
+                if vals?.isDirectory == true {
+                    if vals?.isPackage == true { continue }
+                    if ignoredDirectoryNames.contains(name.lowercased()) { continue }
+                    if current.depth < maxDepth {
+                        childDirs.append((entry, name))
+                    }
+                    continue
+                }
+
+                let ext = entry.pathExtension.lowercased()
+                guard !ext.isEmpty else { continue }
+
+                if RAWImageLoader.rawExtensions.contains(ext) {
+                    rawCount += 1
+                    rawExtCounts[ext, default: 0] += 1
+                    if let d = vals?.contentModificationDate ?? vals?.creationDate, d > latestRawDate {
+                        latestRawDate = d
+                    }
+                } else if RAWImageLoader.fallbackImageExtensions.contains(ext) {
+                    fallbackCount += 1
+                    fallbackExtCounts[ext, default: 0] += 1
+                    if let d = vals?.contentModificationDate ?? vals?.creationDate, d > latestFallbackDate {
+                        latestFallbackDate = d
+                    }
+                }
+            }
+
+            // Enqueue subdirectories in natural order for deterministic traversal
+            for child in childDirs {
+                queue.append((child.url, current.rel + [child.name], current.depth + 1))
+            }
+
+            if rawCount > 0 {
+                let dominantExt = rawExtCounts.max(by: { $0.value < $1.value })?.key
+                let effectiveDate = (latestRawDate == Date.distantPast)
+                    ? ((try? current.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast)
+                    : latestRawDate
+                let formatted = UniversalPhotoFolderFormatter.format(
+                    folderURL: current.url,
+                    relativeComponents: current.rel,
+                    dominantExtension: dominantExt,
+                    latestPhotoDate: effectiveDate
+                )
+                rawFolders.append(PhotoFolderItem(
+                    url: current.url,
+                    rawFolderName: current.url.lastPathComponent,
+                    displayTitle: formatted.title,
+                    subtitle: formatted.subtitle,
+                    photoCount: rawCount,
+                    sortKey: formatted.sortKey,
+                    modificationDate: effectiveDate
+                ))
+            } else if fallbackCount > 0 {
+                let dominantExt = fallbackExtCounts.max(by: { $0.value < $1.value })?.key
+                let effectiveDate = (latestFallbackDate == Date.distantPast)
+                    ? ((try? current.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast)
+                    : latestFallbackDate
+                let formatted = UniversalPhotoFolderFormatter.format(
+                    folderURL: current.url,
+                    relativeComponents: current.rel,
+                    dominantExtension: dominantExt,
+                    latestPhotoDate: effectiveDate
+                )
+                fallbackFolders.append(PhotoFolderItem(
+                    url: current.url,
+                    rawFolderName: current.url.lastPathComponent,
+                    displayTitle: formatted.title,
+                    subtitle: formatted.subtitle,
+                    photoCount: fallbackCount,
+                    sortKey: formatted.sortKey,
+                    modificationDate: effectiveDate
+                ))
+            }
+        }
+
+        // Leaf-up RAW priority: when any RAW shoot folders are found across the drive/tree,
+        // surface ONLY those RAW folders so unrelated .png/.jpg icons/docs on a multi-purpose SSD never pollute the list!
+        var selected = !rawFolders.isEmpty ? rawFolders : fallbackFolders
+        selected.sort { lhs, rhs in
+            if newestFirst {
+                return lhs.sortKey.localizedStandardCompare(rhs.sortKey) == .orderedDescending
+            } else {
+                return lhs.sortKey.localizedStandardCompare(rhs.sortKey) == .orderedAscending
+            }
+        }
+        return selected
     }
 }
 

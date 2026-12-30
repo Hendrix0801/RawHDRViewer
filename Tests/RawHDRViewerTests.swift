@@ -257,6 +257,61 @@ struct RawHDRViewerTestRunner {
             try expectEqual(oldestBox.value.map(\.rawFolderName), ["10051101", "11661226"])
         }
 
+        run("Universal leaf-up discovery finds arbitrary-depth Sony/Nikon/Fuji/Canon RAW folders & prunes junk") {
+            let ssd = try makeTempDir("external_ssd")
+            defer { try? FileManager.default.removeItem(at: ssd) }
+
+            let fm = FileManager.default
+            // Deeply nested multi-camera external SSD layout (depth 2..4)
+            let sonyAlbumRaw = ssd.appendingPathComponent("摄影作品/2026/2026-05-01 京都清水寺/RAW", isDirectory: true)
+            let nikonCard = ssd.appendingPathComponent("相机备份/尼康Z8/DCIM/100NCZ_8", isDirectory: true)
+            let fujiCard = ssd.appendingPathComponent("相机备份/富士X100VI/DCIM/100_FUJI", isDirectory: true)
+            let canonFolder = ssd.appendingPathComponent("2025-10-04 川西行", isDirectory: true)
+            // Junk / non-RAW directories that must be ignored when RAW folders exist
+            let junkNodeModules = ssd.appendingPathComponent("代码备份/node_modules/pkg", isDirectory: true)
+            let junkPrivate = ssd.appendingPathComponent("相机备份/索尼/PRIVATE/THMBNL", isDirectory: true)
+            let exportedJPG = ssd.appendingPathComponent("摄影作品/2026/2026-05-01 京都清水寺/导出JPG", isDirectory: true)
+
+            for d in [sonyAlbumRaw, nikonCard, fujiCard, canonFolder, junkNodeModules, junkPrivate, exportedJPG] {
+                try fm.createDirectory(at: d, withIntermediateDirectories: true)
+            }
+
+            try Data([0x01]).write(to: sonyAlbumRaw.appendingPathComponent("DSC00101.ARW"))
+            try Data([0x01]).write(to: sonyAlbumRaw.appendingPathComponent("DSC00102.ARW"))
+            try Data([0x01]).write(to: nikonCard.appendingPathComponent("DSC_8001.NEF"))
+            try Data([0x01]).write(to: fujiCard.appendingPathComponent("DSCF4201.RAF"))
+            try Data([0x01]).write(to: canonFolder.appendingPathComponent("IMG_0001.CR3"))
+            try Data([0x01]).write(to: junkNodeModules.appendingPathComponent("icon.png"))
+            try Data([0x01]).write(to: junkPrivate.appendingPathComponent("thumb.jpg"))
+            try Data([0x01]).write(to: exportedJPG.appendingPathComponent("final.jpg"))
+
+            let found = SDCardManager.discoverPhotoFoldersSync(in: ssd, newestFirst: true)
+            try expectEqual(found.count, 4, "Should find all 4 RAW leaf folders across arbitrary depth and ignore junk/JPG-only folders")
+
+            let titles = Set(found.map(\.displayTitle))
+            try expect(titles.contains("2026-05-01 京都清水寺 / RAW"), "Generic 'RAW' folder should disambiguate with parent name, got \(titles)")
+            try expect(titles.contains("100NCZ_8"), "Nikon DCF folder should be discovered")
+            try expect(titles.contains("100_FUJI"), "Fujifilm DCF folder should be discovered")
+            try expect(titles.contains("2025-10-04 川西行"), "Custom Canon album folder should be discovered")
+
+            let nikonItem = found.first(where: { $0.rawFolderName == "100NCZ_8" })!
+            try expect(nikonItem.subtitle?.contains("NEF") == true, "Nikon folder subtitle should show NEF badge: \(String(describing: nikonItem.subtitle))")
+        }
+
+        run("Universal discovery falls back cleanly to standard image folders when no RAW files exist") {
+            let root = try makeTempDir("jpg_only_archive")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let album = root.appendingPathComponent("2026/手机相册/海边", isDirectory: true)
+            try FileManager.default.createDirectory(at: album, withIntermediateDirectories: true)
+            try Data([0x01]).write(to: album.appendingPathComponent("IMG_01.HEIC"))
+
+            let found = SDCardManager.discoverPhotoFoldersSync(in: root, newestFirst: true)
+            try expectEqual(found.count, 1)
+            try expectEqual(found[0].displayTitle, "海边")
+            try expectEqual(found[0].photoCount, 1)
+        }
+
         // 4. Metal Shader Compilation & 16-bit HDR Pipeline Verification
         run("MetalShaders compiles cleanly on Apple Silicon GPU with rgba16Float HDR pipeline") {
             guard let device = MTLCreateSystemDefaultDevice() else {

@@ -313,7 +313,7 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         sourcePopup.removeAllItems()
 
         if newSources.isEmpty {
-            sourcePopup.addItem(withTitle: "未检测到已挂载 SD 卡")
+            sourcePopup.addItem(withTitle: "未检测到 SD 卡或移动硬盘")
             sourcePopup.isEnabled = false
             ejectButton.isHidden = true
             activeSourceIndex = -1
@@ -322,8 +322,7 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
 
         sourcePopup.isEnabled = true
         for src in newSources {
-            let prefix = src.isRemovableVolume ? "SD 卡 · " : "目录 · "
-            sourcePopup.addItem(withTitle: "\(prefix)\(src.displayName)")
+            sourcePopup.addItem(withTitle: "\(src.badgePrefix)\(src.displayName)")
         }
 
         if let id = activeID, let idx = newSources.firstIndex(where: { $0.id == id }) {
@@ -335,6 +334,10 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
             sourcePopup.selectItem(at: 0)
             ejectButton.isHidden = !newSources[0].isRemovableVolume
         }
+    }
+
+    func setScanningState() {
+        folderStatusLabel.stringValue = "正在扫描 RAW 目录…"
     }
 
     func updateFolders(_ newFolders: [PhotoFolderItem], activeURL: URL?) {
@@ -393,10 +396,10 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         sourcePopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         sourcePopup.translatesAutoresizingMaskIntoConstraints = false
 
-        ejectButton = NSButton(image: NSImage(systemSymbolName: "eject.fill", accessibilityDescription: "安全推出 SD 卡")!, target: self, action: #selector(ejectClicked(_:)))
+        ejectButton = NSButton(image: NSImage(systemSymbolName: "eject.fill", accessibilityDescription: "安全推出外接介质")!, target: self, action: #selector(ejectClicked(_:)))
         ejectButton.bezelStyle = .rounded
         ejectButton.controlSize = .small
-        ejectButton.toolTip = "安全推出当前 SD 卡"
+        ejectButton.toolTip = "安全推出当前 SD 卡或移动硬盘"
         ejectButton.isHidden = true
 
         let topBar = NSStackView(views: [sourcePopup, ejectButton])

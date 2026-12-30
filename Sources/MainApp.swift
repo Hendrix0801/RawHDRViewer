@@ -454,8 +454,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if emptyOverlayView == nil {
             setupEmptyStateOverlay(in: canvasView, animated: true)
             if let sdBtn = emptySDCardButton {
-                if let firstSD = sdManager.detectMountedCameraVolumes().first {
-                    sdBtn.title = "读取 SD 卡：\(firstSD.displayName)"
+                if let firstVol = sdManager.detectMountedCameraVolumes().first {
+                    sdBtn.title = firstVol.quickButtonTitle
                     sdBtn.isHidden = false
                 } else {
                     sdBtn.isHidden = true
@@ -1089,10 +1089,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sdSources = sdManager.detectMountedCameraVolumes()
         allSources = sdSources + customLocalSources
 
-        // Update quick SD card button on the empty welcome screen
+        // Update quick SD card / external drive button on the empty welcome screen
         if let sdBtn = emptySDCardButton {
-            if let firstSD = sdSources.first {
-                sdBtn.title = "读取 SD 卡：\(firstSD.displayName)"
+            if let firstVol = sdSources.first {
+                sdBtn.title = firstVol.quickButtonTitle
                 sdBtn.isHidden = false
             } else {
                 sdBtn.isHidden = true
@@ -1147,6 +1147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func scanAndDisplayFolders(for source: MediaSource, newestFirst: Bool, autoOpenFirst: Bool) {
         let targetSourceID = source.id
+        browserDrawer.setScanningState()
         sdManager.scanFolders(in: source.browseRootURL, newestFirst: newestFirst) { [weak self] folders in
             Task { @MainActor in
                 guard let self = self, self.activeSource?.id == targetSourceID else { return }
@@ -1365,18 +1366,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openFirstSDCardAction(_ sender: Any?) {
         let sdSources = sdManager.detectMountedCameraVolumes()
-        guard let firstSD = sdSources.first else {
+        guard let firstVol = sdSources.first else {
             let alert = NSAlert()
             alert.alertStyle = .informational
-            alert.messageText = "未检测到包含 DCIM 的相机 SD 卡"
-            alert.informativeText = "请先插入索尼或其他相机 SD 卡，程序会自动识别。"
+            alert.messageText = "未检测到外接 SD 卡或移动硬盘"
+            alert.informativeText = "请先插入相机 SD 卡（索尼 / 尼康 / 富士 / 佳能等）或移动硬盘，程序会自动识别。"
             alert.beginSheetModal(for: window)
             return
         }
         // Immediate tactile animation: fade out welcome screen + glide Liquid Glass drawer in from left!
         dismissEmptyStateOverlayAnimated()
         allSources = sdSources + customLocalSources
-        selectMediaSource(firstSD, openFirstFolder: true)
+        selectMediaSource(firstVol, openFirstFolder: true)
         if !browserDrawer.isVisible {
             browserDrawer.show(attachedTo: window, animated: true)
             updateSidebarButtonTint()
@@ -1460,10 +1461,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 browserDrawer.updatePhotos(photoURLs, activeIndex: 0, folderChanged: true)
                 openPhotoAtCurrentIndex(syncDrawerList: false)
             } else {
-                // Parent folder or SD card root (e.g. /Volumes/SAMSUNG_64G or DCIM) -> scan subfolders & open browser drawer!
+                // Parent folder, external HDD, or SD card root -> recursively discover RAW leaf folders & open drawer!
+                dismissEmptyStateOverlayAnimated()
                 selectMediaSource(source, openFirstFolder: true)
                 if !browserDrawer.isVisible {
-                    browserDrawer.show(attachedTo: window)
+                    browserDrawer.show(attachedTo: window, animated: true)
                     updateSidebarButtonTint()
                 }
             }
@@ -1671,7 +1673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "文件")
         fileMenu.addItem(withTitle: "返回首页", action: #selector(returnToHomeAction(_:)), keyEquivalent: "H")
         fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "读取已挂载的相机 SD 卡", action: #selector(openFirstSDCardAction(_:)), keyEquivalent: "d")
+        fileMenu.addItem(withTitle: "读取已挂载的 SD 卡或移动硬盘", action: #selector(openFirstSDCardAction(_:)), keyEquivalent: "d")
         fileMenu.addItem(withTitle: "打开照片或文件夹…", action: #selector(openDocument(_:)), keyEquivalent: "o")
         let openFolderItem = NSMenuItem(title: "打开 RAW 文件夹…", action: #selector(openFolderAction(_:)), keyEquivalent: "O")
         openFolderItem.keyEquivalentModifierMask = [.command, .shift]
