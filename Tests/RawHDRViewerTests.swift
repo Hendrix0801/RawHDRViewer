@@ -434,7 +434,8 @@ struct RawHDRViewerTestRunner {
             try expectEqual(s2.hdrEnabled, false)
             try expectEqual(s2.activeOutputNits, s2.sdrWhiteNits, "In SDR mode, active output nits must equal SDR white nits")
 
-            // Cursor-anchored step zoom (LinearMouse ⌘=/⌘- path) must execute cleanly without crashing
+            // Cursor-anchored step zoom (LinearMouse ⌘=/⌘- & mouse wheel path) supports rubber-band shrink past minZoom
+            canvas.zoomByStepAtCursor(factor: 0.75) // Rubber-band bounce below 1.0
             canvas.zoomByStepAtCursor(factor: 1.25)
             canvas.zoomByStepAtCursor(factor: 1.0 / 1.25)
             canvas.zoomToNative1xAnimated()

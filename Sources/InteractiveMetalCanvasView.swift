@@ -143,7 +143,9 @@ final class InteractiveMetalCanvasView: NSView {
     // 2) Command + Scroll Wheel Smooth Zoom
     private var wheelZoomActive: Bool = false
     private var wheelTargetZoom: Double = 1.0
+    private var wheelRawTargetZoom: Double = 1.0
     private var wheelAnchorPoint: SIMD2<Double> = .zero
+    private var wheelBounceHoldTimer: Double = 0.0
 
     // 3) Critically-Damped 120Hz iOS Spring
     private var springActive: Bool = false
@@ -492,14 +494,29 @@ final class InteractiveMetalCanvasView: NSView {
                 )
             }
         }
+        applyWheelZoomStep(factor: factor, anchor: focal)
+    }
+
+    /// Unified smooth wheel/step zoom with iOS-style rubber-band resistance past minZoom/maxZoom
+    /// and automatic 120Hz spring snap-back — matching trackpad pinch behavior 1:1.
+    private func applyWheelZoomStep(factor: Double, anchor: SIMD2<Double>) {
         if !wheelZoomActive {
             springActive = false
             mouseCoastActive = false
-            wheelTargetZoom = min(max(zoom, minZoom), maxZoom)
+            wheelRawTargetZoom = inverseRubberBandZoom(from: zoom)
             wheelZoomActive = true
         }
-        wheelAnchorPoint = focal
-        wheelTargetZoom = min(max(wheelTargetZoom * factor, minZoom), maxZoom)
+        let rawMin = minZoom * 0.60
+        let rawMax = maxZoom * 1.90
+        wheelRawTargetZoom = min(max(wheelRawTargetZoom * factor, rawMin), rawMax)
+        wheelTargetZoom = rubberBandZoom(from: wheelRawTargetZoom)
+        wheelAnchorPoint = anchor
+
+        if wheelTargetZoom < minZoom - 1e-4 || wheelTargetZoom > maxZoom + 1e-4 {
+            wheelBounceHoldTimer = 0.12
+        } else {
+            wheelBounceHoldTimer = 0.0
+        }
         wakeDisplayLink()
     }
 
@@ -600,6 +617,7 @@ final class InteractiveMetalCanvasView: NSView {
 
     private func cancelAllAnimations() {
         wheelZoomActive = false
+        wheelBounceHoldTimer = 0.0
         springActive = false
         mouseCoastActive = false
         springLogZoomVelocity = 0.0
@@ -609,6 +627,7 @@ final class InteractiveMetalCanvasView: NSView {
 
     private func startSpring(toZoom targetZ: Double, toOffset targetOff: SIMD2<Double>) {
         wheelZoomActive = false
+        wheelBounceHoldTimer = 0.0
         mouseCoastActive = false
         springTargetZoom = min(max(targetZ, minZoom), maxZoom)
         springTargetOffset = targetOff
@@ -715,16 +734,7 @@ final class InteractiveMetalCanvasView: NSView {
                     zoomStepFactor = pow(1.24, sign * effectiveNotches)
                 }
 
-                if !wheelZoomActive {
-                    springActive = false
-                    mouseCoastActive = false
-                    wheelTargetZoom = min(max(zoom, minZoom), maxZoom)
-                    wheelZoomActive = true
-                }
-
-                wheelAnchorPoint = focal
-                wheelTargetZoom = min(max(wheelTargetZoom * zoomStepFactor, minZoom), maxZoom)
-                wakeDisplayLink()
+                applyWheelZoomStep(factor: zoomStepFactor, anchor: focal)
             }
             return
         }
@@ -1009,6 +1019,21 @@ final class InteractiveMetalCanvasView: NSView {
                 keepAlive = true
                 shouldRender = true
                 needsHUDRefresh = true
+            }
+        }
+
+        // Rubber-band spring snap-back after mouse wheel stops overshooting minZoom or maxZoom
+        if wheelBounceHoldTimer > 0 {
+            wheelBounceHoldTimer -= dt
+            if wheelBounceHoldTimer <= 0 {
+                wheelBounceHoldTimer = 0
+                if zoom < minZoom - 1e-4 || zoom > maxZoom + 1e-4 ||
+                    wheelTargetZoom < minZoom - 1e-4 || wheelTargetZoom > maxZoom + 1e-4 {
+                    snapBackIfNeeded(focalPoint: wheelAnchorPoint)
+                    keepAlive = true
+                }
+            } else {
+                keepAlive = true
             }
         }
 
