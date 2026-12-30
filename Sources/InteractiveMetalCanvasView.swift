@@ -477,6 +477,32 @@ final class InteractiveMetalCanvasView: NSView {
         startSpring(toZoom: target, toOffset: clamped)
     }
 
+    /// Smooth 120Hz cursor-anchored step zoom used by ⌘+/⌘=/⌘- shortcuts AND LinearMouse's
+    /// `Command + Mouse Wheel -> zoom` interception (which injects ⌘= / ⌘- key events).
+    func zoomByStepAtCursor(factor: Double) {
+        guard currentTexture != nil else { return }
+        var focal: SIMD2<Double> = .zero
+        if let win = window {
+            let winPt = win.mouseLocationOutsideOfEventStream
+            let local = convert(winPt, from: nil)
+            if bounds.contains(local) {
+                focal = SIMD2<Double>(
+                    Double(local.x - bounds.width * 0.5),
+                    Double(local.y - bounds.height * 0.5)
+                )
+            }
+        }
+        if !wheelZoomActive {
+            springActive = false
+            mouseCoastActive = false
+            wheelTargetZoom = min(max(zoom, minZoom), maxZoom)
+            wheelZoomActive = true
+        }
+        wheelAnchorPoint = focal
+        wheelTargetZoom = min(max(wheelTargetZoom * factor, minZoom), maxZoom)
+        wakeDisplayLink()
+    }
+
     // MARK: - Camera Geometry Helpers
     private var fitScale: Double {
         let vw = max(1.0, Double(bounds.width))
@@ -644,16 +670,18 @@ final class InteractiveMetalCanvasView: NSView {
         toggleQuickZoom(at: focal)
     }
 
-    // MARK: - 2) Command + Scroll Wheel Zoom & Two-Finger Trackpad Pan
+    // MARK: - 2) Mouse Wheel Zoom (Direct & Cmd+Scroll) & Two-Finger Trackpad Pan
     override func scrollWheel(with event: NSEvent) {
         guard currentTexture != nil else { return }
         let isCmdPressed = event.modifierFlags.contains(.command)
+        let isRealTrackpadGesture = event.hasPreciseScrollingDeltas && (event.phase != [] || event.momentumPhase != [])
 
-        if isCmdPressed {
-            if event.momentumPhase != [] { return }
+        // Physical mouse wheel (no touch phase) zooms directly like Windows Photos —
+        // whether Command is held or not! Trackpad two-finger scroll still pans unless Command is held.
+        if isCmdPressed || !isRealTrackpadGesture {
+            if isRealTrackpadGesture && event.momentumPhase != [] { return }
 
             let focal = viewCenteredPoint(from: event)
-            let isRealTrackpadGesture = event.hasPreciseScrollingDeltas && event.phase != []
 
             if isRealTrackpadGesture {
                 cancelAllAnimations()
@@ -668,22 +696,23 @@ final class InteractiveMetalCanvasView: NSView {
                 offset = nextOffset
                 requestInteractiveFrame(updateHUD: true)
             } else {
-                let rawDeltaY = Double(event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY)
+                // Mouse wheel (discrete or smooth-scroll utility like LinearMouse/Mos)
+                let primaryDelta = abs(event.scrollingDeltaY) >= abs(event.deltaY)
+                    ? Double(event.scrollingDeltaY)
+                    : Double(event.deltaY)
+                let rawDeltaY = event.isDirectionInvertedFromDevice ? -primaryDelta : primaryDelta
                 if abs(rawDeltaY) < 1e-5 { return }
 
                 let zoomStepFactor: Double
                 if event.hasPreciseScrollingDeltas {
-                    let clampedPts = min(max(rawDeltaY, -120.0), 120.0)
-                    zoomStepFactor = exp(clampedPts * 0.0085)
+                    let clampedPts = min(max(rawDeltaY, -90.0), 90.0)
+                    zoomStepFactor = exp(clampedPts * 0.006)
                 } else {
-                    var lines = rawDeltaY
-                    if abs(lines) < 0.75 {
-                        let rawFine = Double(event.isDirectionInvertedFromDevice ? -event.deltaY : event.deltaY)
-                        let sign = rawDeltaY >= 0 ? 1.0 : -1.0
-                        lines = sign * max(abs(lines), min(abs(rawFine) * 2.5, 1.0))
-                    }
-                    let clampedLines = min(max(lines, -6.0), 6.0)
-                    zoomStepFactor = pow(1.22, clampedLines)
+                    let sign = rawDeltaY >= 0 ? 1.0 : -1.0
+                    let mag = abs(rawDeltaY)
+                    // Log-compress large line multipliers (e.g. LinearMouse speed boost) so 1 notch feels crisp & controlled
+                    let effectiveNotches = min(log2(1.0 + mag), 2.8)
+                    zoomStepFactor = pow(1.24, sign * effectiveNotches)
                 }
 
                 if !wheelZoomActive {
@@ -700,7 +729,7 @@ final class InteractiveMetalCanvasView: NSView {
             return
         }
 
-        // Non-Command Scroll: Panning
+        // Trackpad Two-Finger Panning
         let dx = Double(event.scrollingDeltaX)
         let dy = Double(event.scrollingDeltaY)
 
@@ -715,42 +744,34 @@ final class InteractiveMetalCanvasView: NSView {
 
         guard zoom > 1.001 else { return }
 
-        if event.hasPreciseScrollingDeltas && (event.phase != [] || event.momentumPhase != []) {
-            if event.phase == .began {
-                isTrackpadPanning = true
-                cancelAllAnimations()
-            }
+        if event.phase == .began {
+            isTrackpadPanning = true
+            cancelAllAnimations()
+        }
 
-            if event.phase == .began || event.phase == .changed {
-                offset = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
-                requestInteractiveFrame()
-            } else if event.momentumPhase == .began || event.momentumPhase == .changed {
-                let next = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
-                offset = next
-                let lim = maxAllowedOffset(atZoom: zoom)
-                let overshoot = max(max(0.0, abs(offset.x) - lim.x), max(0.0, abs(offset.y) - lim.y))
-                if overshoot > 36.0 {
-                    snapBackIfNeeded()
-                    return
-                }
-                requestInteractiveFrame()
+        if event.phase == .began || event.phase == .changed {
+            offset = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
+            requestInteractiveFrame()
+        } else if event.momentumPhase == .began || event.momentumPhase == .changed {
+            let next = applyPanDeltaWithRubberBand(SIMD2<Double>(dx, dy), to: offset, atZoom: zoom)
+            offset = next
+            let lim = maxAllowedOffset(atZoom: zoom)
+            let overshoot = max(max(0.0, abs(offset.x) - lim.x), max(0.0, abs(offset.y) - lim.y))
+            if overshoot > 36.0 {
+                snapBackIfNeeded()
+                return
             }
+            requestInteractiveFrame()
+        }
 
-            if event.phase == .ended || event.phase == .cancelled {
-                isTrackpadPanning = false
-                if event.momentumPhase == [] {
-                    snapBackIfNeeded()
-                }
-            }
-            if event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+        if event.phase == .ended || event.phase == .cancelled {
+            isTrackpadPanning = false
+            if event.momentumPhase == [] {
                 snapBackIfNeeded()
             }
-        } else {
-            cancelAllAnimations()
-            let scale = event.hasPreciseScrollingDeltas ? 1.0 : 28.0
-            let delta = SIMD2<Double>(dx * scale, dy * scale)
-            offset = clampedOffset(for: offset + delta, atZoom: zoom)
-            requestInteractiveFrame()
+        }
+        if event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+            snapBackIfNeeded()
         }
     }
 
@@ -832,6 +853,22 @@ final class InteractiveMetalCanvasView: NSView {
     }
 
     // MARK: - Keyboard Shortcuts
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.contains(.command) {
+            switch event.keyCode {
+            case 24, 69: // ⌘= / ⌘+ / Numpad + (also injected by LinearMouse Command+Scroll!)
+                zoomByStepAtCursor(factor: 1.25)
+                return true
+            case 27, 78: // ⌘- / Numpad - (also injected by LinearMouse Command+Scroll!)
+                zoomByStepAtCursor(factor: 1.0 / 1.25)
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         let isCmd = event.modifierFlags.contains(.command)
         switch event.keyCode {
@@ -849,6 +886,12 @@ final class InteractiveMetalCanvasView: NSView {
             return
         case 125 where isCmd: // Cmd + Down -> Next Folder
             onNavigateFolderDelta?(1)
+            return
+        case 24, 69: // = / + / Numpad +
+            zoomByStepAtCursor(factor: 1.25)
+            return
+        case 27, 78: // - / Numpad -
+            zoomByStepAtCursor(factor: 1.0 / 1.25)
             return
         default:
             break

@@ -1049,6 +1049,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case 125 where isCmd: // Cmd+Down
                 self.navigateFolder(by: 1)
                 return true
+            case 24, 69: // ⌘+ / =
+                self.canvasView.zoomByStepAtCursor(factor: 1.25)
+                return true
+            case 27, 78: // ⌘- / -
+                self.canvasView.zoomByStepAtCursor(factor: 1.0 / 1.25)
+                return true
             default:
                 break
             }
@@ -1620,6 +1626,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         canvasView.zoomToNative1xAnimated()
     }
 
+    @objc private func zoomInAction(_ sender: Any?) {
+        canvasView.zoomByStepAtCursor(factor: 1.25)
+    }
+
+    @objc private func zoomOutAction(_ sender: Any?) {
+        canvasView.zoomByStepAtCursor(factor: 1.0 / 1.25)
+    }
+
     @objc private func prevFolderMenuAction(_ sender: Any?) {
         navigateFolder(by: -1)
     }
@@ -1663,6 +1677,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "适应窗口大小", action: #selector(fitToWindowAction(_:)), keyEquivalent: "0")
         viewMenu.addItem(withTitle: "100% 原始像素 (1:1)", action: #selector(actualPixelsAction(_:)), keyEquivalent: "1")
+        viewMenu.addItem(withTitle: "放大", action: #selector(zoomInAction(_:)), keyEquivalent: "=")
+        viewMenu.addItem(withTitle: "缩小", action: #selector(zoomOutAction(_:)), keyEquivalent: "-")
         viewMenu.addItem(.separator())
         let hdrItem = NSMenuItem(title: "切换 HDR / SDR 高光对比", action: #selector(toggleHDRClicked(_:)), keyEquivalent: "h")
         hdrItem.keyEquivalentModifierMask = []
