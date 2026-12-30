@@ -66,12 +66,17 @@ PLIST
 if [[ -f "$PROJECT_DIR/Resources/AppIcon.icns" ]]; then
     cp "$PROJECT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 fi
+if [[ -f "$PROJECT_DIR/Resources/GoogleSans-Medium.ttf" ]]; then
+    cp "$PROJECT_DIR/Resources/GoogleSans-Medium.ttf" "$RESOURCES_DIR/GoogleSans-Medium.ttf"
+fi
 
 echo "Compiling RawHDRViewer (-O release optimization for Apple Silicon M4)..."
 swiftc -O \
     -parse-as-library \
     "$PROJECT_DIR/Sources/Shaders.swift" \
     "$PROJECT_DIR/Sources/RAWImageLoader.swift" \
+    "$PROJECT_DIR/Sources/SDCardManager.swift" \
+    "$PROJECT_DIR/Sources/BrowserDrawerPanel.swift" \
     "$PROJECT_DIR/Sources/InteractiveMetalCanvasView.swift" \
     "$PROJECT_DIR/Sources/MainApp.swift" \
     -framework AppKit \
@@ -79,6 +84,7 @@ swiftc -O \
     -framework QuartzCore \
     -framework CoreImage \
     -framework CoreGraphics \
+    -framework CoreText \
     -framework ImageIO \
     -framework UniformTypeIdentifiers \
     -o "$MACOS_DIR/RawHDRViewer"

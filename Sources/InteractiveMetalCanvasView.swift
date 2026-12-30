@@ -1,7 +1,77 @@
 import AppKit
+import Darwin
 import Metal
 import QuartzCore
 import simd
+
+/// Lightweight live hardware luminance meter using macOS CoreDisplay + DisplayServices.
+/// Reads exact panel peak SDR/HDR nits and current linear backlight brightness so the HUD can
+/// display real physical nits (e.g. "激发 1600 nit" / "SDR 400 nit") instead of abstract EDR multipliers.
+private final class DisplayLuminanceMeter {
+    private typealias CreateInfoDictFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
+    private typealias GetLinearBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+
+    private let createInfoDict: CreateInfoDictFn?
+    private let getLinearBrightness: GetLinearBrightnessFn?
+
+    private var cachedDisplayID: CGDirectDisplayID = 0
+    private var cachedPeakSDR: Float = 500.0
+    private var cachedPeakHDR: Float = 1600.0
+
+    init() {
+        var infoFn: CreateInfoDictFn?
+        if let cd = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY),
+           let sym = dlsym(cd, "CoreDisplay_DisplayCreateInfoDictionary") {
+            infoFn = unsafeBitCast(sym, to: CreateInfoDictFn.self)
+        }
+        self.createInfoDict = infoFn
+
+        var brightFn: GetLinearBrightnessFn?
+        if let ds = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+           let sym = dlsym(ds, "DisplayServicesGetLinearBrightness") {
+            brightFn = unsafeBitCast(sym, to: GetLinearBrightnessFn.self)
+        }
+        self.getLinearBrightness = brightFn
+    }
+
+    func measure(screen: NSScreen?, liveEDR: Float, peakHDRLuminance: Float, hdrEnabled: Bool) -> (sdrWhiteNits: Float, activeOutputNits: Float) {
+        let targetScreen = screen ?? NSScreen.main
+        let displayID = (targetScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+
+        if displayID != cachedDisplayID {
+            cachedDisplayID = displayID
+            var peakSDR: Float = 500.0
+            var peakHDR: Float = 1600.0
+            if let fn = createInfoDict, let cfDict = fn(displayID)?.takeRetainedValue() as? [String: Any] {
+                if let sdr = cfDict["NonReferencePeakSDRLuminance"] as? NSNumber, sdr.floatValue > 50 {
+                    peakSDR = sdr.floatValue
+                }
+                if let hdr = cfDict["NonReferencePeakHDRLuminance"] as? NSNumber, hdr.floatValue > peakSDR {
+                    peakHDR = hdr.floatValue
+                } else {
+                    peakHDR = peakSDR
+                }
+            }
+            cachedPeakSDR = peakSDR
+            cachedPeakHDR = peakHDR
+        }
+
+        var linearBright: Float = 0.667
+        if let fn = getLinearBrightness {
+            var lb: Float = 0
+            if fn(displayID, &lb) == 0, lb > 0.01, lb <= 1.05 {
+                linearBright = lb
+            }
+        }
+
+        let sdrWhite = max(20.0, cachedPeakSDR * linearBright)
+        let activeCeiling = min(cachedPeakHDR, sdrWhite * max(1.0, liveEDR))
+        let activeOutput: Float = hdrEnabled
+            ? min(activeCeiling, sdrWhite * max(1.0, peakHDRLuminance))
+            : sdrWhite
+        return (sdrWhite, activeOutput)
+    }
+}
 
 struct CanvasHUDState: Equatable {
     var hasPhoto: Bool
@@ -13,6 +83,8 @@ struct CanvasHUDState: Equatable {
     var hdrEnabled: Bool
     var peakHDR: Float
     var screenEDR: Float
+    var sdrWhiteNits: Float
+    var activeOutputNits: Float
     var zoomRelativeToFit: Double
     var zoomRelativeToNativePixel: Double
 }
@@ -25,6 +97,7 @@ final class InteractiveMetalCanvasView: NSView {
     private var trilinearAnisoSampler: MTLSamplerState!
     private var linearZeroMipSampler: MTLSamplerState!
     private var metalLayer: CAMetalLayer!
+    private let drawableInflightSemaphore = DispatchSemaphore(value: 3)
     private let linearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
 
     // MARK: - Photo State (Strictly 1 active texture in VRAM at a time)
@@ -47,6 +120,7 @@ final class InteractiveMetalCanvasView: NSView {
     private var hdrMixTarget: Float = 1.0
     private var hdrRampHoldTimer: Double = 0.0 // Tracks ~2.5s XDR Mini-LED hardware backlight ramp for live HUD update
     private var imageOpacity: Float = 1.0
+    private let luminanceMeter = DisplayLuminanceMeter()
 
     // MARK: - Camera Transform State (Double precision)
     private var zoom: Double = 1.0
@@ -92,6 +166,8 @@ final class InteractiveMetalCanvasView: NSView {
     var onFilesDropped: (([URL]) -> Void)?
     var onHUDUpdate: ((CanvasHUDState) -> Void)?
     var onNavigateDelta: ((Int) -> Void)?
+    var onNavigateFolderDelta: ((Int) -> Void)?
+    var onToggleBrowser: (() -> Void)?
     var onOpenInCameraRaw: (() -> Void)?
     var onNeedsFullPixel: (() -> Void)?
     var onReleaseFullPixel: (() -> Void)?
@@ -145,8 +221,7 @@ final class InteractiveMetalCanvasView: NSView {
         layer.wantsExtendedDynamicRangeContent = false
         layer.isOpaque = true
         layer.framebufferOnly = true
-        // 双缓冲足够跟上 120Hz；少一张 float16 drawable 就能省下一整屏显存。
-        layer.maximumDrawableCount = 2
+        layer.maximumDrawableCount = 3
         layer.presentsWithTransaction = false
         self.metalLayer = layer
         return layer
@@ -655,9 +730,10 @@ final class InteractiveMetalCanvasView: NSView {
         window?.makeFirstResponder(self)
         let local = convert(event.locationInWindow, from: nil)
 
-        // Top 52pt titlebar/header zone behaves like a native macOS/Windows titlebar:
-        // Double-click zooms the window to fill the screen (never zooms the photo!), single-drag moves the window.
-        if local.y < 52.0 {
+        // Top titlebar + control header zone behaves like a native titlebar (double-click zooms window, never photo!)
+        let isFullScreen = window?.styleMask.contains(.fullScreen) ?? false
+        let headerSafeHeight: CGFloat = isFullScreen ? 52.0 : 76.0
+        if local.y < headerSafeHeight {
             if event.clickCount == 2 {
                 window?.zoom(nil)
             } else {
@@ -728,12 +804,22 @@ final class InteractiveMetalCanvasView: NSView {
 
     // MARK: - Keyboard Shortcuts
     override func keyDown(with event: NSEvent) {
+        let isCmd = event.modifierFlags.contains(.command)
         switch event.keyCode {
-        case 123: // Left Arrow
+        case 48: // Tab -> Toggle SD Card / Folder Browser Drawer
+            onToggleBrowser?()
+            return
+        case 123: // Left Arrow -> Previous Photo
             onNavigateDelta?(-1)
             return
-        case 124: // Right Arrow
+        case 124: // Right Arrow -> Next Photo
             onNavigateDelta?(1)
+            return
+        case 126 where isCmd: // Cmd + Up -> Previous Folder
+            onNavigateFolderDelta?(-1)
+            return
+        case 125 where isCmd: // Cmd + Down -> Next Folder
+            onNavigateFolderDelta?(1)
             return
         default:
             break
@@ -743,6 +829,10 @@ final class InteractiveMetalCanvasView: NSView {
             return
         }
         switch chars {
+        case "[":
+            onNavigateFolderDelta?(-1)
+        case "]":
+            onNavigateFolderDelta?(1)
         case "h":
             toggleHDRMode()
         case "e":
@@ -930,8 +1020,12 @@ final class InteractiveMetalCanvasView: NSView {
         guard let metalLayer = metalLayer,
               bounds.width > 1, bounds.height > 1 else { return }
 
+        drawableInflightSemaphore.wait()
         guard let drawable = metalLayer.nextDrawable(),
-              let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            drawableInflightSemaphore.signal()
+            return
+        }
 
         let passDesc = MTLRenderPassDescriptor()
         passDesc.colorAttachments[0].texture = drawable.texture
@@ -956,7 +1050,8 @@ final class InteractiveMetalCanvasView: NSView {
             let texScaleRatio = imageWidth / max(1.0, texW)
             let screenPxPerTexel = Float(fitScale * zoom * backingScale * texScaleRatio)
             let vpSizePx = SIMD2<Float>(Float(metalLayer.drawableSize.width), Float(metalLayer.drawableSize.height))
-            let topGlassPx = Float(72.0 * backingScale) // Seamless progressive frosted glass canopy across top 72pt
+            let isFullScreen = window?.styleMask.contains(.fullScreen) ?? false
+            let topGlassPx = Float((isFullScreen ? 72.0 : 114.0) * backingScale) // Smooth progressive frosted glass covering both Row 1 (logo) & Row 2 (controls)
 
             var uniforms = ViewerUniforms(
                 uvOrigin: SIMD2<Float>(Float(uMin), Float(vMin)),
@@ -982,6 +1077,9 @@ final class InteractiveMetalCanvasView: NSView {
         }
 
         cmdBuf.present(drawable)
+        cmdBuf.addCompletedHandler { [drawableInflightSemaphore] _ in
+            drawableInflightSemaphore.signal()
+        }
         cmdBuf.commit()
     }
 
@@ -1009,7 +1107,14 @@ final class InteractiveMetalCanvasView: NSView {
     }
 
     private func notifyHUD(force: Bool = false) {
-        let liveEDR = Float(window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let activeScreen = window?.screen ?? NSScreen.main
+        let liveEDR = Float(activeScreen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let nits = luminanceMeter.measure(
+            screen: activeScreen,
+            liveEDR: liveEDR,
+            peakHDRLuminance: peakHDRLuminance,
+            hdrEnabled: hdrEnabled
+        )
         let state = CanvasHUDState(
             hasPhoto: currentTexture != nil,
             fileName: currentFileName,
@@ -1019,8 +1124,10 @@ final class InteractiveMetalCanvasView: NSView {
             isRAW: isRAWPhoto,
             hdrEnabled: hdrEnabled,
             peakHDR: peakHDRLuminance,
-            // HUD 只显示一位小数，量化后再比较，避免 EDR 微抖触发整栏重绘。
+            // HUD 只显示一位小数与 10 nit 步进，量化后再比较，避免 EDR 微抖触发整栏重绘。
             screenEDR: (liveEDR * 10.0).rounded() / 10.0,
+            sdrWhiteNits: (nits.sdrWhiteNits / 10.0).rounded() * 10.0,
+            activeOutputNits: (nits.activeOutputNits / 10.0).rounded() * 10.0,
             zoomRelativeToFit: zoom,
             zoomRelativeToNativePixel: zoom / max(1e-6, nativePixelZoom)
         )

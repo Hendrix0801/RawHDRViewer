@@ -1,8 +1,9 @@
 import AppKit
+import CoreText
 import Metal
 import UniformTypeIdentifiers
 
-// MARK: - Crisp Interactive Button inside Individual Liquid Glass Capsule (like iOS 27 Photos top-right buttons)
+// MARK: - Crisp Interactive Button inside Individual Liquid Glass Capsule
 private final class FloatingGlassActionButton: NSButton {
     private var hoverOverlay: CALayer!
     private var isHovered: Bool = false {
@@ -110,7 +111,6 @@ private final class TransparentTopDragView: NSView {
             return
         }
         if event.clickCount == 2 {
-            // Native macOS/Windows titlebar double-click: zoom window to fill screen / restore!
             mainWindow.zoom(nil)
         } else {
             mainWindow.performDrag(with: event)
@@ -124,8 +124,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
     private var canvasView: InteractiveMetalCanvasView!
     private var loader: RAWImageLoader!
+    private var sdManager: SDCardManager!
+    private var browserDrawer: BrowserDrawerController!
 
-    // Playlist / Folder State
+    // Sources & Folder / Playlist State
+    private var customLocalSources: [MediaSource] = []
+    private var allSources: [MediaSource] = []
+    private var activeSource: MediaSource?
+    private var activeFolders: [PhotoFolderItem] = []
+    private var activeFolderURL: URL?
+
     private var photoURLs: [URL] = []
     private var currentIndex: Int = 0
     private var lastNavDirection: Int = 1
@@ -133,11 +141,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Empty-state view (removed completely once a photo loads so CAMetalLayer has zero subviews)
     private var emptyOverlayView: NSView?
+    private var emptySDCardButton: NSButton?
 
-    // Completely transparent detached top HUD child NSWindow:
-    // Floats pure crisp fixed-column text + individual Liquid Glass (NSGlassEffectView) action capsules
-    // right over the seamless borderless progressive frosted glass rendered in canvasView's Metal shader!
+    // Completely transparent detached top child NSWindows (2-row native macOS layout):
+    // Row 1 (brandWindow, centered 180x28): balanced with macOS traffic lights without ever touching them!
+    // Row 2 (hudWindow, full-width 44pt directly below Row 1): photo info & Liquid Glass controls.
+    private var brandWindow: NSPanel!
     private var hudWindow: NSPanel!
+    private var sidebarToggleButton: FloatingGlassActionButton!
+    private var sidebarGlassWrapper: NSView!
     private var navGroupView: NSView!
     private var prevButton: FloatingGlassActionButton!
     private var nextButton: FloatingGlassActionButton!
@@ -156,16 +168,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return photoURLs[currentIndex]
     }
 
-    // 记录上一帧 HUD，避免缩放过程中反复改文字、重建按钮图标。
-    private var lastHUDFileName: String = ""
-    private var lastHUDResolution: String = ""
-    private var lastHUDPeak: String = ""
-    private var lastHUDScreenEDR: String = ""
-    private var lastHUDZoom: String = ""
-    private var lastHUDHDREnabled: Bool?
-    private var lastHUDIndexText: String = ""
-    private var lastHUDHasMultiple: Bool?
-
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
@@ -181,9 +183,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         self.loader = RAWImageLoader(device: device, commandQueue: queue)
+        self.sdManager = SDCardManager()
+        self.browserDrawer = BrowserDrawerController()
+
         setupMenuBar()
         setupWindow(device: device, queue: queue)
         setupBorderlessTopOverlay()
+        wireBrowserDrawerCallbacks()
+        refreshMediaSources(autoSelectSDIfNoneActive: false)
+
+        sdManager.onVolumesChanged = { [weak self] in
+            Task { @MainActor in
+                self?.refreshMediaSources(autoSelectSDIfNoneActive: false)
+            }
+        }
 
         let cliURLs = CommandLine.arguments
             .dropFirst()
@@ -215,8 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Main Pure-CAMetalLayer Window
     private func setupWindow(device: MTLDevice, queue: MTLCommandQueue) {
         let screenRect = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let winW = min(max(1140.0, screenRect.width * 0.78), 1680.0)
-        let winH = min(max(740.0, screenRect.height * 0.82), 1120.0)
+        let winW = min(max(1180.0, screenRect.width * 0.80), 1680.0)
+        let winH = min(max(760.0, screenRect.height * 0.84), 1120.0)
         let contentRect = NSRect(
             x: screenRect.midX - winW * 0.5,
             y: screenRect.midY - winH * 0.5,
@@ -236,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
         window.backgroundColor = NSColor(calibratedWhite: 0.01, alpha: 1.0)
-        window.minSize = NSSize(width: 760, height: 460)
+        window.minSize = NSSize(width: 820, height: 480)
         window.collectionBehavior = [.fullScreenPrimary]
 
         canvasView = InteractiveMetalCanvasView(device: device, commandQueue: queue)
@@ -251,15 +264,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         canvasView.onNavigateDelta = { [weak self] delta in
             self?.navigate(by: delta)
         }
+        canvasView.onNavigateFolderDelta = { [weak self] delta in
+            self?.navigateFolder(by: delta)
+        }
+        canvasView.onToggleBrowser = { [weak self] in
+            self?.toggleBrowserDrawer(nil)
+        }
         canvasView.onOpenInCameraRaw = { [weak self] in
             self?.openCurrentInCameraRaw(nil)
-        }
-        canvasView.onNeedsFullPixel = { [weak self] in
-            self?.loadFullPixelForCurrentPhoto()
-        }
-        canvasView.onReleaseFullPixel = { [weak self] in
-            guard let self = self, let url = self.currentPhotoURL else { return }
-            self.loader.releaseFullPixel(for: url)
         }
 
         window.contentView = canvasView
@@ -274,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in repEvents {
             NotificationCenter.default.addObserver(
                 self,
-                selector: #selector(repositionHUDWindow),
+                selector: #selector(repositionChildOverlays),
                 name: name,
                 object: window
             )
@@ -289,20 +301,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         container.translatesAutoresizingMaskIntoConstraints = false
         parent.addSubview(container)
 
-        let title = NSTextField(labelWithString: "拖入 RAW 文件夹或索尼 .ARW 照片")
-        title.font = NSFont.systemFont(ofSize: 20, weight: .semibold)
+        let title = NSTextField(labelWithString: "拖入 SD 卡、文件夹或照片")
+        title.font = NSFont.systemFont(ofSize: 19, weight: .semibold)
         title.textColor = NSColor(white: 0.92, alpha: 1.0)
         title.alignment = .center
 
         let subtitle = NSTextField(
-            labelWithString: "100% 全像素加载  ·  XDR 真 1600nits 硬件背光激发\n触控板双指捏合  ·  ⌘+滚轮定点缩放  ·  ←/→ 翻页  ·  E 跳转 Camera Raw"
+            labelWithString: "Tab 目录面板  ·  [ / ] 切换目录  ·  ← / → 翻页  ·  E 跳转 Camera Raw"
         )
-        subtitle.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        subtitle.textColor = NSColor(white: 0.58, alpha: 1.0)
+        subtitle.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        subtitle.textColor = NSColor(white: 0.52, alpha: 1.0)
         subtitle.alignment = .center
-        subtitle.maximumNumberOfLines = 2
+        subtitle.maximumNumberOfLines = 1
 
-        let openFolderBtn = NSButton(title: "打开 RAW 文件夹… (⌘⇧O)", target: self, action: #selector(openFolderAction(_:)))
+        let sdBtn = NSButton(title: "读取 SD 卡", target: self, action: #selector(openFirstSDCardAction(_:)))
+        sdBtn.bezelStyle = .rounded
+        sdBtn.controlSize = .large
+        sdBtn.bezelColor = NSColor(calibratedRed: 0.16, green: 0.56, blue: 0.98, alpha: 1.0)
+        sdBtn.isHidden = true
+        self.emptySDCardButton = sdBtn
+
+        let openFolderBtn = NSButton(title: "打开文件夹… (⌘⇧O)", target: self, action: #selector(openFolderAction(_:)))
         openFolderBtn.bezelStyle = .rounded
         openFolderBtn.controlSize = .large
 
@@ -310,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openFileBtn.bezelStyle = .rounded
         openFileBtn.controlSize = .large
 
-        let btnRow = NSStackView(views: [openFolderBtn, openFileBtn])
+        let btnRow = NSStackView(views: [sdBtn, openFolderBtn, openFileBtn])
         btnRow.orientation = .horizontal
         btnRow.spacing = 12
 
@@ -333,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.emptyOverlayView = container
     }
 
-    // MARK: - Borderless Floating Typography + Individual Liquid Glass Controls (iOS 27 Photos Style)
+    // MARK: - Borderless Top Overlay (iOS 27 Progressive Glass Typography + Individual Liquid Glass Controls)
     private func makeFloatingTextLabel(width: CGFloat, alignment: NSTextAlignment = .center, size: CGFloat = 12, weight: NSFont.Weight = .medium, alpha: CGFloat = 0.94) -> NSTextField {
         let tf = NSTextField(labelWithString: "")
         tf.font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
@@ -341,7 +360,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tf.alignment = alignment
         tf.lineBreakMode = .byTruncatingMiddle
         tf.translatesAutoresizingMaskIntoConstraints = false
-        // Soft optical drop shadow keeps floating borderless text crisp over bright sunlit areas without dark boxes
         let shadow = NSShadow()
         shadow.shadowColor = NSColor(white: 0.0, alpha: 0.72)
         shadow.shadowOffset = NSSize(width: 0, height: -0.5)
@@ -401,10 +419,179 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func loadBrandFont(size: CGFloat) -> NSFont {
+        if let fontURL = Bundle.main.url(forResource: "GoogleSans-Medium", withExtension: "ttf") {
+            CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+        }
+        if let googleSans = NSFont(name: "GoogleSans-Medium", size: size) {
+            return googleSans
+        }
+        return NSFont.systemFont(ofSize: size, weight: .medium)
+    }
+
+    /// Bespoke transparent floating brand mark derived from our AppIcon prism-frame identity
+    /// (no square tile background, matching Antigravity's floating header lockup).
+    private func makeFloatingBrandMarkImage(size: CGSize = NSSize(width: 19, height: 19)) -> NSImage {
+        let img = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+
+            let s = min(rect.width, rect.height)
+            let ox = (rect.width - s) * 0.5
+            let oy = (rect.height - s) * 0.5
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+            // Subtle ambient shadow so the transparent glyph stays crisp even over bright HDR clouds
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -0.6), blur: 2.6, color: NSColor(white: 0.0, alpha: 0.50).cgColor)
+
+            // 1) Radiant HDR diagonal beam + upper-right solar flare (signature blue -> white -> warm amber)
+            let beamPath = CGMutablePath()
+            beamPath.move(to: CGPoint(x: ox + s * 0.22, y: oy + s * 0.14))
+            beamPath.addLine(to: CGPoint(x: ox + s * 0.44, y: oy + s * 0.14))
+            beamPath.addLine(to: CGPoint(x: ox + s * 0.84, y: oy + s * 0.88))
+            beamPath.addLine(to: CGPoint(x: ox + s * 0.62, y: oy + s * 0.88))
+            beamPath.closeSubpath()
+
+            ctx.saveGState()
+            ctx.addPath(beamPath)
+            ctx.clip()
+            let beamColors = [
+                NSColor(calibratedRed: 0.44, green: 0.78, blue: 1.00, alpha: 0.92).cgColor,
+                NSColor(calibratedRed: 0.97, green: 0.99, blue: 1.00, alpha: 1.00).cgColor,
+                NSColor(calibratedRed: 1.00, green: 0.78, blue: 0.36, alpha: 0.96).cgColor
+            ] as CFArray
+            if let grad = CGGradient(colorsSpace: colorSpace, colors: beamColors, locations: [0.0, 0.52, 1.0]) {
+                ctx.drawLinearGradient(
+                    grad,
+                    start: CGPoint(x: ox + s * 0.24, y: oy + s * 0.18),
+                    end: CGPoint(x: ox + s * 0.82, y: oy + s * 0.84),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                )
+            }
+            ctx.restoreGState()
+
+            // Soft specular flare dot where the beam pierces the upper-right rim
+            ctx.saveGState()
+            let flareCenter = CGPoint(x: ox + s * 0.70, y: oy + s * 0.76)
+            let flareColors = [
+                NSColor(white: 1.0, alpha: 0.95).cgColor,
+                NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.54, alpha: 0.45).cgColor,
+                NSColor(calibratedRed: 0.62, green: 0.84, blue: 1.0, alpha: 0.0).cgColor
+            ] as CFArray
+            if let flareGrad = CGGradient(colorsSpace: colorSpace, colors: flareColors, locations: [0.0, 0.45, 1.0]) {
+                ctx.drawRadialGradient(
+                    flareGrad,
+                    startCenter: flareCenter,
+                    startRadius: 0,
+                    endCenter: flareCenter,
+                    endRadius: s * 0.24,
+                    options: []
+                )
+            }
+            ctx.restoreGState()
+
+            // 2) Clean frosted glass vertical viewfinder frame (matches AppIconMaster.png silhouette)
+            let frameRect = CGRect(
+                x: ox + s * 0.21,
+                y: oy + s * 0.12,
+                width: s * 0.58,
+                height: s * 0.74
+            )
+            let framePath = CGPath(roundedRect: frameRect, cornerWidth: s * 0.16, cornerHeight: s * 0.16, transform: nil)
+            let strokeWidth = max(1.6, s * 0.115)
+            let strokedFrame = framePath.copy(strokingWithWidth: strokeWidth, lineCap: .round, lineJoin: .round, miterLimit: 2)
+
+            ctx.saveGState()
+            ctx.addPath(strokedFrame)
+            ctx.clip()
+            let rimColors = [
+                NSColor(white: 1.0, alpha: 0.95).cgColor,
+                NSColor(white: 0.88, alpha: 0.78).cgColor,
+                NSColor(white: 0.76, alpha: 0.72).cgColor
+            ] as CFArray
+            if let rimGrad = CGGradient(colorsSpace: colorSpace, colors: rimColors, locations: [0.0, 0.5, 1.0]) {
+                ctx.drawLinearGradient(
+                    rimGrad,
+                    start: CGPoint(x: frameRect.midX, y: frameRect.maxY),
+                    end: CGPoint(x: frameRect.midX, y: frameRect.minY),
+                    options: []
+                )
+            }
+            ctx.restoreGState()
+
+            ctx.restoreGState()
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+
     private func setupBorderlessTopOverlay() {
-        let overlayHeight: CGFloat = 44.0
+        // --- ROW 1: Bespoke floating brand lockup (transparent vector glyph + Google Sans Medium) ---
+        // Vertically centered directly on the live screen midY of macOS traffic light buttons.
+        let bPanel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 236, height: 32),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        bPanel.appearance = NSAppearance(named: .darkAqua)
+        bPanel.isOpaque = false
+        bPanel.backgroundColor = .clear
+        bPanel.hasShadow = false
+        bPanel.level = .normal
+        bPanel.hidesOnDeactivate = true
+        bPanel.collectionBehavior = [.fullScreenAuxiliary]
+
+        let row1 = TransparentTopDragView(frame: NSRect(x: 0, y: 0, width: 236, height: 32))
+        row1.mainWindow = window
+
+        let brandMark = NSImageView()
+        brandMark.image = makeFloatingBrandMarkImage(size: NSSize(width: 19, height: 19))
+        brandMark.imageScaling = .scaleProportionallyUpOrDown
+        brandMark.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            brandMark.widthAnchor.constraint(equalToConstant: 19),
+            brandMark.heightAnchor.constraint(equalToConstant: 19)
+        ])
+
+        let brandFont = loadBrandFont(size: 14.5)
+        let brandShadow = NSShadow()
+        brandShadow.shadowColor = NSColor(white: 0.0, alpha: 0.62)
+        brandShadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        brandShadow.shadowBlurRadius = 4.0
+
+        let brandAttrs: [NSAttributedString.Key: Any] = [
+            .font: brandFont,
+            .foregroundColor: NSColor(white: 1.0, alpha: 0.94),
+            .kern: -0.25,
+            .baselineOffset: -0.8,
+            .shadow: brandShadow
+        ]
+        let appBrandLabel = NSTextField(labelWithAttributedString: NSAttributedString(string: "RAW HDR Viewer", attributes: brandAttrs))
+        appBrandLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let brandStack = NSStackView(views: [brandMark, appBrandLabel])
+        brandStack.orientation = .horizontal
+        brandStack.alignment = .centerY
+        brandStack.spacing = 7
+        brandStack.translatesAutoresizingMaskIntoConstraints = false
+        row1.addSubview(brandStack)
+
+        NSLayoutConstraint.activate([
+            brandStack.centerXAnchor.constraint(equalTo: row1.centerXAnchor),
+            brandStack.centerYAnchor.constraint(equalTo: row1.centerYAnchor)
+        ])
+
+        bPanel.contentView = row1
+        self.brandWindow = bPanel
+
+        // --- ROW 2: Full-width edge-to-edge photo bar (42pt tall) cleanly below the 28pt traffic-light strip ---
+        let row2Height: CGFloat = 42.0
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: overlayHeight),
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: row2Height),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -412,15 +599,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = false // ZERO rectangular window shadow!
+        panel.hasShadow = false
         panel.level = .normal
         panel.hidesOnDeactivate = true
         panel.collectionBehavior = [.fullScreenAuxiliary]
 
-        let root = TransparentTopDragView(frame: NSRect(x: 0, y: 0, width: 960, height: overlayHeight))
-        root.mainWindow = window
+        let row2 = TransparentTopDragView(frame: NSRect(x: 0, y: 0, width: 980, height: row2Height))
+        row2.mainWindow = window
 
-        // 1) Left section: Borderless crisp filename + folder index directly over the seamless progressive top blur
+        // 1) Left section: Clean Apple-HIG circular Liquid Glass sidebar toggle + Folder Nav + Filename
+        sidebarToggleButton = FloatingGlassActionButton()
+        sidebarToggleButton.target = self
+        sidebarToggleButton.action = #selector(toggleBrowserDrawer(_:))
+        sidebarToggleButton.toolTip = "显示 / 隐藏目录侧边栏 (Tab / ⌘B)"
+        sidebarToggleButton.setContent(text: "", symbolName: "sidebar.left", color: NSColor(white: 1.0, alpha: 0.94))
+        sidebarGlassWrapper = wrapInLiquidGlassCapsule(sidebarToggleButton, width: 28, height: 28, tint: nil)
+
         prevButton = FloatingGlassActionButton()
         prevButton.target = self
         prevButton.action = #selector(prevPhotoClicked(_:))
@@ -432,7 +626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             prevButton.heightAnchor.constraint(equalToConstant: 24)
         ])
 
-        indexLabel = makeFloatingTextLabel(width: 58, alignment: .center, size: 12, weight: .semibold, alpha: 0.88)
+        indexLabel = makeFloatingTextLabel(width: 56, alignment: .center, size: 12, weight: .semibold, alpha: 0.88)
 
         nextButton = FloatingGlassActionButton()
         nextButton.target = self
@@ -452,18 +646,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         navStack.translatesAutoresizingMaskIntoConstraints = false
         self.navGroupView = navStack
 
-        fileNameLabel = makeFloatingTextLabel(width: 136, alignment: .left, size: 13, weight: .semibold, alpha: 1.0)
+        fileNameLabel = makeFloatingTextLabel(width: 132, alignment: .left, size: 13, weight: .semibold, alpha: 1.0)
 
-        let leftStack = NSStackView(views: [navStack, fileNameLabel])
+        let leftStack = NSStackView(views: [sidebarGlassWrapper, navStack, fileNameLabel])
         leftStack.orientation = .horizontal
         leftStack.alignment = .centerY
-        leftStack.spacing = 8
+        leftStack.spacing = 10
+        leftStack.setCustomSpacing(12, after: sidebarGlassWrapper)
         leftStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // 2) Center section: Strictly Fixed-Width Floating Columns (ZERO horizontal jitter!)
+        // 2) Center section: Strictly Fixed-Width Floating Telemetry Columns
         resolutionLabel = makeFloatingTextLabel(width: 82, alignment: .center, size: 12, weight: .medium, alpha: 0.90)
-        peakHDRLabel    = makeFloatingTextLabel(width: 74, alignment: .center, size: 12, weight: .medium, alpha: 0.90)
-        screenEDRLabel  = makeFloatingTextLabel(width: 74, alignment: .center, size: 12, weight: .medium, alpha: 0.90)
+        peakHDRLabel    = makeFloatingTextLabel(width: 86, alignment: .center, size: 12, weight: .medium, alpha: 0.90)
+        peakHDRLabel.toolTip = "RAW 照片本身包含的高光动态范围余量（超出标准白点的档数 EV）"
+        screenEDRLabel  = makeFloatingTextLabel(width: 98, alignment: .center, size: 12, weight: .medium, alpha: 0.94)
+        screenEDRLabel.toolTip = "当前 Mac 屏幕实时激发输出的高光峰值亮度（尼特 nit）"
         zoomLabel       = makeFloatingTextLabel(width: 78, alignment: .center, size: 12, weight: .semibold, alpha: 0.98)
 
         let centerStack = NSStackView(views: [
@@ -477,7 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         centerStack.spacing = 6
         centerStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // 3) Right section: Individual Native Liquid Glass Capsules (matching iOS 27 Photos top-right ≡ & 選擇!)
+        // 3) Right section: Individual Native Liquid Glass Capsules
         hdrToggleButton = FloatingGlassActionButton()
         hdrToggleButton.target = self
         hdrToggleButton.action = #selector(toggleHDRClicked(_:))
@@ -511,7 +708,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rightStack.spacing = 8
         rightStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // Batch the right-side Liquid Glass capsules inside NSGlassEffectContainerView on macOS 26+
         let rightContainer: NSView
         if #available(macOS 26.0, *) {
             let glassContainer = NSGlassEffectContainerView()
@@ -523,46 +719,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rightContainer = rightStack
         }
 
-        root.addSubview(leftStack)
-        root.addSubview(centerStack)
-        root.addSubview(rightContainer)
+        row2.addSubview(leftStack)
+        row2.addSubview(centerStack)
+        row2.addSubview(rightContainer)
 
-        let centerXConstraint = centerStack.centerXAnchor.constraint(equalTo: root.centerXAnchor)
+        let centerXConstraint = centerStack.centerXAnchor.constraint(equalTo: row2.centerXAnchor)
         centerXConstraint.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            leftStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 6),
-            leftStack.centerYAnchor.constraint(equalTo: root.centerYAnchor),
+            leftStack.leadingAnchor.constraint(equalTo: row2.leadingAnchor, constant: 14),
+            leftStack.centerYAnchor.constraint(equalTo: row2.centerYAnchor),
 
             centerXConstraint,
-            centerStack.centerYAnchor.constraint(equalTo: root.centerYAnchor),
+            centerStack.centerYAnchor.constraint(equalTo: row2.centerYAnchor),
             centerStack.leadingAnchor.constraint(greaterThanOrEqualTo: leftStack.trailingAnchor, constant: 10),
             centerStack.trailingAnchor.constraint(lessThanOrEqualTo: rightContainer.leadingAnchor, constant: -10),
 
-            rightContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            rightContainer.centerYAnchor.constraint(equalTo: root.centerYAnchor)
+            rightContainer.trailingAnchor.constraint(equalTo: row2.trailingAnchor, constant: -14),
+            rightContainer.centerYAnchor.constraint(equalTo: row2.centerYAnchor)
         ])
 
-        panel.contentView = root
+        panel.contentView = row2
         self.hudWindow = panel
+
+        // Attach Row 1 centered brand immediately so even the empty welcome screen has the clean centered logo!
+        window.addChildWindow(brandWindow, ordered: .above)
+        repositionChildOverlays()
+        DispatchQueue.main.async { [weak self] in
+            self?.repositionChildOverlays()
+        }
     }
 
-    @objc private func repositionHUDWindow() {
-        guard let hudWindow = hudWindow, hudWindow.parent != nil else { return }
+    @objc private func repositionChildOverlays() {
         let isFullScreen = window.styleMask.contains(.fullScreen)
-        let leftSafeInset: CGFloat = isFullScreen ? 16.0 : 80.0 // Clear macOS top-left traffic lights cleanly
-        let overlayHeight: CGFloat = 44.0
-
         let winFrame = window.frame
-        let overlayWidth = max(660.0, winFrame.width - leftSafeInset)
-        let targetFrame = NSRect(
-            x: round(winFrame.minX + leftSafeInset),
-            y: round(winFrame.maxY - overlayHeight - 1.0),
-            width: round(overlayWidth),
-            height: overlayHeight
+
+        // Measure the exact live screen midY of the macOS traffic-light close button so Row 1 is pixel-parallel!
+        var trafficCenterY = winFrame.maxY - 19.0
+        var row1BottomY = winFrame.maxY - 34.0
+        if !isFullScreen, let closeBtn = window.standardWindowButton(.closeButton) {
+            let rectInWin = closeBtn.convert(closeBtn.bounds, to: nil)
+            let rectInScreen = window.convertToScreen(rectInWin)
+            if rectInScreen.height > 1.0 {
+                trafficCenterY = rectInScreen.midY
+                row1BottomY = min(rectInScreen.minY - 6.0, winFrame.maxY - 32.0)
+            }
+        }
+
+        if let brandWindow = brandWindow {
+            if isFullScreen {
+                if brandWindow.parent != nil {
+                    window.removeChildWindow(brandWindow)
+                }
+                brandWindow.orderOut(nil)
+            } else {
+                if brandWindow.parent == nil {
+                    window.addChildWindow(brandWindow, ordered: .above)
+                }
+                let bw: CGFloat = 236.0
+                let bh: CGFloat = 32.0
+                let bFrame = NSRect(
+                    x: round(winFrame.midX - bw * 0.5),
+                    y: round(trafficCenterY - bh * 0.5),
+                    width: bw,
+                    height: bh
+                )
+                if brandWindow.frame != bFrame {
+                    brandWindow.setFrame(bFrame, display: true)
+                }
+            }
+        }
+
+        if let hudWindow = hudWindow, hudWindow.parent != nil {
+            let row2Height: CGFloat = 42.0
+            let row2TopY = isFullScreen ? (winFrame.maxY - 4.0) : row1BottomY
+            let targetFrame = NSRect(
+                x: round(winFrame.minX),
+                y: round(row2TopY - row2Height),
+                width: round(winFrame.width),
+                height: row2Height
+            )
+            if hudWindow.frame != targetFrame {
+                hudWindow.setFrame(targetFrame, display: true)
+            }
+        }
+
+        if browserDrawer.isVisible {
+            browserDrawer.reposition(relativeTo: window)
+        }
+    }
+
+    private func updateSidebarButtonTint() {
+        // Follow Apple macOS HIG: keep the sidebar toggle button clean neutral Liquid Glass (no muddy blue fill!)
+        let open = browserDrawer.isVisible
+        sidebarToggleButton.setContent(
+            text: "",
+            symbolName: "sidebar.left",
+            color: NSColor(white: 1.0, alpha: open ? 1.0 : 0.86)
         )
-        if hudWindow.frame != targetFrame {
-            hudWindow.setFrame(targetFrame, display: true)
+        if #available(macOS 26.0, *), let g = sidebarGlassWrapper as? NSGlassEffectView {
+            g.tintColor = open ? NSColor(white: 0.0, alpha: 0.14) : nil
         }
     }
 
@@ -571,97 +827,290 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let empty = emptyOverlayView {
                 empty.removeFromSuperview()
                 emptyOverlayView = nil
+                emptySDCardButton = nil
             }
             if hudWindow.parent == nil {
                 window.addChildWindow(hudWindow, ordered: .above)
-                repositionHUDWindow()
+                repositionChildOverlays()
             }
         } else {
             return
         }
 
         let hasMultiple = photoURLs.count > 1
-        if lastHUDHasMultiple != hasMultiple {
-            navGroupView.isHidden = !hasMultiple
-            lastHUDHasMultiple = hasMultiple
-        }
+        navGroupView.isHidden = !hasMultiple
         if hasMultiple {
-            let indexText = "\(currentIndex + 1)/\(photoURLs.count)"
-            if lastHUDIndexText != indexText {
-                indexLabel.stringValue = indexText
-                prevButton.isEnabled = currentIndex > 0
-                nextButton.isEnabled = currentIndex < photoURLs.count - 1
-                lastHUDIndexText = indexText
+            indexLabel.stringValue = "\(currentIndex + 1)/\(photoURLs.count)"
+            prevButton.isEnabled = currentIndex > 0
+            nextButton.isEnabled = currentIndex < photoURLs.count - 1
+        }
+
+        fileNameLabel.stringValue = state.fileName
+        resolutionLabel.stringValue = "\(state.pixelWidth)×\(state.pixelHeight)"
+
+        if state.isPreviewDecoding {
+            peakHDRLabel.stringValue = "解码中…"
+        } else {
+            let peak = max(1.0, state.peakHDR)
+            let stops = log2(peak)
+            if stops >= 0.1 {
+                peakHDRLabel.stringValue = String(format: "HDR +%.1f EV", stops)
+            } else {
+                peakHDRLabel.stringValue = "标准动态范围"
             }
         }
 
-        if lastHUDFileName != state.fileName {
-            fileNameLabel.stringValue = state.fileName
-            lastHUDFileName = state.fileName
-        }
-
-        let resolutionText = "\(state.pixelWidth)×\(state.pixelHeight)"
-        if lastHUDResolution != resolutionText {
-            resolutionLabel.stringValue = resolutionText
-            lastHUDResolution = resolutionText
-        }
-
-        let edr = max(1.0, state.screenEDR)
-        let peakText: String
-        if state.isPreviewDecoding {
-            peakText = "解码中…"
+        // Round nicely to nearest 10 nits for calm, readable hardware telemetry
+        let roundedOutputNits = Int(round(state.activeOutputNits / 10.0) * 10.0)
+        if state.hdrEnabled && state.activeOutputNits > state.sdrWhiteNits * 1.08 {
+            screenEDRLabel.stringValue = "激发 \(roundedOutputNits) nit"
         } else {
-            let peak = max(1.0, state.peakHDR)
-            peakText = String(format: "高光 %.1f×", peak)
-        }
-        if lastHUDPeak != peakText {
-            peakHDRLabel.stringValue = peakText
-            lastHUDPeak = peakText
-        }
-
-        let screenEDRText = String(format: "激发 %.1f×", edr)
-        if lastHUDScreenEDR != screenEDRText {
-            screenEDRLabel.stringValue = screenEDRText
-            lastHUDScreenEDR = screenEDRText
+            let roundedSDR = Int(round(state.sdrWhiteNits / 10.0) * 10.0)
+            screenEDRLabel.stringValue = "SDR \(roundedSDR) nit"
         }
 
         let nativePct = Int(round(state.zoomRelativeToNativePixel * 100.0))
-        let zoomText: String
         if abs(state.zoomRelativeToFit - 1.0) < 0.008 {
-            zoomText = "适应 \(nativePct)%"
+            zoomLabel.stringValue = "适应 \(nativePct)%"
         } else if abs(state.zoomRelativeToNativePixel - 1.0) < 0.015 {
-            zoomText = "100% 1:1"
+            zoomLabel.stringValue = "100% 1:1"
         } else {
-            zoomText = "\(nativePct)%"
-        }
-        if lastHUDZoom != zoomText {
-            zoomLabel.stringValue = zoomText
-            lastHUDZoom = zoomText
+            zoomLabel.stringValue = "\(nativePct)%"
         }
 
-        // 只有 HDR/SDR 真正切换时才重建 SF Symbol，缩放时不要走这条重路径。
-        if lastHUDHDREnabled != state.hdrEnabled {
-            if state.hdrEnabled {
-                hdrToggleButton.setContent(
-                    text: "HDR",
-                    symbolName: "sun.max.fill",
-                    color: NSColor(calibratedRed: 0.48, green: 1.0, blue: 0.68, alpha: 1.0)
-                )
-                if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
-                    g.tintColor = NSColor(calibratedRed: 0.14, green: 0.72, blue: 0.38, alpha: 0.16)
-                }
-            } else {
-                hdrToggleButton.setContent(
-                    text: "SDR",
-                    symbolName: "sun.min",
-                    color: NSColor(white: 0.92, alpha: 0.88)
-                )
-                if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
-                    g.tintColor = nil
+        if state.hdrEnabled {
+            hdrToggleButton.setContent(
+                text: "HDR",
+                symbolName: "sun.max.fill",
+                color: NSColor(calibratedRed: 0.48, green: 1.0, blue: 0.68, alpha: 1.0)
+            )
+            if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
+                g.tintColor = NSColor(calibratedRed: 0.14, green: 0.72, blue: 0.38, alpha: 0.16)
+            }
+        } else {
+            hdrToggleButton.setContent(
+                text: "SDR",
+                symbolName: "sun.min",
+                color: NSColor(white: 0.92, alpha: 0.88)
+            )
+            if #available(macOS 26.0, *), let g = hdrGlassWrapper as? NSGlassEffectView {
+                g.tintColor = nil
+            }
+        }
+    }
+
+    // MARK: - SD Card & Multi-Folder Browser Wiring
+    private func wireBrowserDrawerCallbacks() {
+        browserDrawer.onSelectSource = { [weak self] source in
+            self?.selectMediaSource(source, openFirstFolder: true)
+        }
+        browserDrawer.onRequestAddFolder = { [weak self] in
+            self?.openFolderAction(nil)
+        }
+        browserDrawer.onRequestEjectVolume = { [weak self] volumeURL in
+            self?.ejectSDCard(volumeURL: volumeURL)
+        }
+        browserDrawer.onRequestSortToggle = { [weak self] newestFirst in
+            guard let self = self, let src = self.activeSource else { return }
+            self.scanAndDisplayFolders(for: src, newestFirst: newestFirst, autoOpenFirst: false)
+        }
+        browserDrawer.onSelectFolder = { [weak self] folder in
+            self?.openFolderItem(folder)
+        }
+        browserDrawer.onSelectPhotoIndex = { [weak self] idx in
+            guard let self = self, idx >= 0 && idx < self.photoURLs.count else { return }
+            self.lastNavDirection = idx >= self.currentIndex ? 1 : -1
+            self.currentIndex = idx
+            self.openPhotoAtCurrentIndex(syncDrawerList: false)
+        }
+        browserDrawer.onForwardedKeyEvent = { [weak self] event in
+            guard let self = self else { return false }
+            let isCmd = event.modifierFlags.contains(.command)
+            switch event.keyCode {
+            case 48: // Tab
+                self.toggleBrowserDrawer(nil)
+                return true
+            case 123: // Left Arrow
+                self.navigate(by: -1)
+                return true
+            case 124: // Right Arrow
+                self.navigate(by: 1)
+                return true
+            case 126 where isCmd: // Cmd+Up
+                self.navigateFolder(by: -1)
+                return true
+            case 125 where isCmd: // Cmd+Down
+                self.navigateFolder(by: 1)
+                return true
+            default:
+                break
+            }
+            if let ch = event.charactersIgnoringModifiers?.lowercased() {
+                switch ch {
+                case "[":
+                    self.navigateFolder(by: -1)
+                    return true
+                case "]":
+                    self.navigateFolder(by: 1)
+                    return true
+                case "h":
+                    self.canvasView.toggleHDRMode()
+                    return true
+                case "e":
+                    self.openCurrentInCameraRaw(nil)
+                    return true
+                default:
+                    break
                 }
             }
-            lastHUDHDREnabled = state.hdrEnabled
+            return false
         }
+    }
+
+    private func refreshMediaSources(autoSelectSDIfNoneActive: Bool) {
+        let sdSources = sdManager.detectMountedCameraVolumes()
+        allSources = sdSources + customLocalSources
+
+        // Update quick SD card button on the empty welcome screen
+        if let sdBtn = emptySDCardButton {
+            if let firstSD = sdSources.first {
+                sdBtn.title = "读取 SD 卡：\(firstSD.displayName)"
+                sdBtn.isHidden = false
+            } else {
+                sdBtn.isHidden = true
+            }
+        }
+
+        // If active source was an ejected SD card, clear it cleanly
+        if let current = activeSource, !allSources.contains(where: { $0.id == current.id }) {
+            activeSource = allSources.first
+        } else if activeSource == nil && autoSelectSDIfNoneActive {
+            activeSource = allSources.first
+        }
+
+        browserDrawer.updateSources(allSources, activeID: activeSource?.id)
+        if let src = activeSource {
+            scanAndDisplayFolders(for: src, newestFirst: browserDrawer.sortNewestFirst, autoOpenFirst: photoURLs.isEmpty)
+        } else {
+            activeFolders = []
+            browserDrawer.updateFolders([], activeURL: nil)
+        }
+    }
+
+    private func selectMediaSource(_ source: MediaSource, openFirstFolder: Bool) {
+        activeSource = source
+        browserDrawer.updateSources(allSources, activeID: source.id)
+        scanAndDisplayFolders(for: source, newestFirst: browserDrawer.sortNewestFirst, autoOpenFirst: openFirstFolder)
+    }
+
+    private func scanAndDisplayFolders(for source: MediaSource, newestFirst: Bool, autoOpenFirst: Bool) {
+        let targetSourceID = source.id
+        sdManager.scanFolders(in: source.browseRootURL, newestFirst: newestFirst) { [weak self] folders in
+            Task { @MainActor in
+                guard let self = self, self.activeSource?.id == targetSourceID else { return }
+                self.activeFolders = folders
+                self.browserDrawer.updateFolders(folders, activeURL: self.activeFolderURL)
+
+                if autoOpenFirst, let firstFolder = folders.first {
+                    self.openFolderItem(firstFolder)
+                }
+            }
+        }
+    }
+
+    private func openFolderItem(_ folder: PhotoFolderItem) {
+        activeFolderURL = folder.url
+        browserDrawer.updateFolders(activeFolders, activeURL: folder.url)
+
+        let scanned = RAWImageLoader.scanFolderForPhotos(folderURL: folder.url)
+        guard !scanned.urls.isEmpty else { return }
+
+        photoURLs = scanned.urls
+        currentIndex = 0
+        lastNavDirection = 1
+        browserDrawer.updatePhotos(photoURLs, activeIndex: 0, folderChanged: true)
+        openPhotoAtCurrentIndex(syncDrawerList: false)
+    }
+
+    private func registerCustomLocalRoot(_ folderURL: URL) -> MediaSource {
+        // If user dropped/selected an SD card root (contains DCIM), route straight to its DCIM directory!
+        let dcimURL = folderURL.appendingPathComponent("DCIM", isDirectory: true)
+        var isDir: ObjCBool = false
+        let browseRoot = (FileManager.default.fileExists(atPath: dcimURL.path, isDirectory: &isDir) && isDir.boolValue)
+            ? dcimURL
+            : folderURL
+
+        // Check if this already matches a detected SD card
+        if let existingSD = allSources.first(where: { $0.browseRootURL.standardizedFileURL == browseRoot.standardizedFileURL }) {
+            return existingSD
+        }
+
+        let id = "local:\(browseRoot.standardizedFileURL.path)"
+        if let existing = customLocalSources.first(where: { $0.id == id }) {
+            return existing
+        }
+
+        let src = MediaSource(
+            id: id,
+            displayName: folderURL.lastPathComponent,
+            browseRootURL: browseRoot,
+            kind: .localFolder
+        )
+        customLocalSources.insert(src, at: 0)
+        if customLocalSources.count > 8 {
+            customLocalSources = Array(customLocalSources.prefix(8))
+        }
+        allSources = sdManager.detectMountedCameraVolumes() + customLocalSources
+        return src
+    }
+
+    private func ejectSDCard(volumeURL: URL) {
+        // Free active cache first so macOS doesn't complain the volume is busy
+        loader.cancelPrefetch()
+        loader.pruneCache(keeping: [])
+
+        do {
+            try NSWorkspace.shared.unmountAndEjectDevice(at: volumeURL)
+            refreshMediaSources(autoSelectSDIfNoneActive: false)
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "无法推出 \(volumeURL.lastPathComponent)"
+            alert.informativeText = error.localizedDescription
+            alert.beginSheetModal(for: window)
+        }
+    }
+
+    @objc private func openFirstSDCardAction(_ sender: Any?) {
+        let sdSources = sdManager.detectMountedCameraVolumes()
+        guard let firstSD = sdSources.first else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "未检测到包含 DCIM 的相机 SD 卡"
+            alert.informativeText = "请先插入索尼或其他相机 SD 卡，程序会自动识别。"
+            alert.beginSheetModal(for: window)
+            return
+        }
+        allSources = sdSources + customLocalSources
+        selectMediaSource(firstSD, openFirstFolder: true)
+        if !browserDrawer.isVisible {
+            browserDrawer.show(attachedTo: window)
+            updateSidebarButtonTint()
+        }
+    }
+
+    @objc private func toggleBrowserDrawer(_ sender: Any?) {
+        if browserDrawer.isVisible {
+            browserDrawer.hide()
+        } else {
+            if activeSource == nil {
+                refreshMediaSources(autoSelectSDIfNoneActive: true)
+            }
+            browserDrawer.show(attachedTo: window)
+        }
+        updateSidebarButtonTint()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(canvasView)
     }
 
     // MARK: - Folder & File Loading
@@ -681,7 +1130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openFolderAction(_ sender: Any?) {
         let panel = NSOpenPanel()
-        panel.title = "选择包含 RAW 照片的文件夹"
+        panel.title = "选择 SD 卡或包含 RAW 照片的文件夹"
         panel.prompt = "加载文件夹"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -701,20 +1150,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             activeScopedFolderURL?.stopAccessingSecurityScopedResource()
             activeScopedFolderURL = first.startAccessingSecurityScopedResource() ? first : nil
 
-            let scanned = RAWImageLoader.scanFolderForPhotos(folderURL: first)
-            guard !scanned.urls.isEmpty else {
-                let alert = NSAlert()
-                alert.alertStyle = .informational
-                alert.messageText = "该文件夹中未找到 RAW 照片"
-                alert.informativeText = "目录：\(first.lastPathComponent)"
-                alert.beginSheetModal(for: window)
-                return
-            }
+            // Check if this folder directly contains RAW photos OR is a parent/SD root containing photo subfolders
+            let directScan = RAWImageLoader.scanFolderForPhotos(folderURL: first)
+            let source = registerCustomLocalRoot(first)
 
-            photoURLs = scanned.urls
-            currentIndex = 0
-            lastNavDirection = 1
-            openPhotoAtCurrentIndex()
+            if !directScan.urls.isEmpty {
+                // Directly contains RAWs -> open immediately, and also populate parent/self in browser drawer!
+                let parentURL = first.deletingLastPathComponent()
+                let parentSource = registerCustomLocalRoot(parentURL)
+                activeSource = parentSource
+                activeFolderURL = first
+                browserDrawer.updateSources(allSources, activeID: parentSource.id)
+                scanAndDisplayFolders(for: parentSource, newestFirst: browserDrawer.sortNewestFirst, autoOpenFirst: false)
+
+                photoURLs = directScan.urls
+                currentIndex = 0
+                lastNavDirection = 1
+                browserDrawer.updatePhotos(photoURLs, activeIndex: 0, folderChanged: true)
+                openPhotoAtCurrentIndex(syncDrawerList: false)
+            } else {
+                // Parent folder or SD card root (e.g. /Volumes/SAMSUNG_64G or DCIM) -> scan subfolders & open browser drawer!
+                selectMediaSource(source, openFirstFolder: true)
+                if !browserDrawer.isVisible {
+                    browserDrawer.show(attachedTo: window)
+                    updateSidebarButtonTint()
+                }
+            }
         } else {
             let fileURLs = urls.filter { u in
                 var d: ObjCBool = false
@@ -726,7 +1187,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             photoURLs = fileURLs
             currentIndex = 0
             lastNavDirection = 1
-            openPhotoAtCurrentIndex()
+            browserDrawer.updatePhotos(photoURLs, activeIndex: 0, folderChanged: true)
+            openPhotoAtCurrentIndex(syncDrawerList: false)
         }
     }
 
@@ -736,7 +1198,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard nextIdx >= 0 && nextIdx < photoURLs.count else { return }
         lastNavDirection = delta >= 0 ? 1 : -1
         currentIndex = nextIdx
-        openPhotoAtCurrentIndex()
+        openPhotoAtCurrentIndex(syncDrawerList: true)
+    }
+
+    private func navigateFolder(by delta: Int) {
+        guard activeFolders.count > 1 else { return }
+        let curIdx = activeFolders.firstIndex(where: { $0.url == activeFolderURL }) ?? 0
+        let nextIdx = curIdx + delta
+        guard nextIdx >= 0 && nextIdx < activeFolders.count else { return }
+        openFolderItem(activeFolders[nextIdx])
     }
 
     private func neighborPrefetchURL() -> URL? {
@@ -752,9 +1222,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func openPhotoAtCurrentIndex() {
+    private func openPhotoAtCurrentIndex(syncDrawerList: Bool) {
         guard let url = currentPhotoURL else { return }
         let neighbor = neighborPrefetchURL()
+
+        if syncDrawerList {
+            browserDrawer.updateActivePhotoIndex(currentIndex)
+        }
 
         window.title = photoURLs.count > 1
             ? "\(url.lastPathComponent) (\(currentIndex + 1)/\(photoURLs.count))"
@@ -789,22 +1263,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         )
-    }
-
-    private func loadFullPixelForCurrentPhoto() {
-        guard let url = currentPhotoURL else { return }
-        loader.requestFullPixel(url: url) { [weak self] result in
-            Task { @MainActor in
-                guard let self = self, self.currentPhotoURL == url else { return }
-                switch result {
-                case .success(let fullPhoto):
-                    self.canvasView.displayLoadedPhoto(fullPhoto, preserveCameraIfSameURL: true)
-                case .failure:
-                    // 全像素失败时继续显示当前分辨率，并允许下次放大再试。
-                    self.canvasView.fullPixelRequestDidFail()
-                }
-            }
-        }
     }
 
     // MARK: - Photoshop Camera Raw Quick Jump
@@ -885,6 +1343,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         canvasView.zoomToNative1xAnimated()
     }
 
+    @objc private func prevFolderMenuAction(_ sender: Any?) {
+        navigateFolder(by: -1)
+    }
+
+    @objc private func nextFolderMenuAction(_ sender: Any?) {
+        navigateFolder(by: 1)
+    }
+
     // MARK: - Minimal Menu Bar
     private func setupMenuBar() {
         let mainMenu = NSMenu()
@@ -900,6 +1366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenuItem = NSMenuItem()
         mainMenu.addItem(fileMenuItem)
         let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(withTitle: "读取已挂载的相机 SD 卡", action: #selector(openFirstSDCardAction(_:)), keyEquivalent: "d")
         fileMenu.addItem(withTitle: "打开照片或文件夹…", action: #selector(openDocument(_:)), keyEquivalent: "o")
         let openFolderItem = NSMenuItem(title: "打开 RAW 文件夹…", action: #selector(openFolderAction(_:)), keyEquivalent: "O")
         openFolderItem.keyEquivalentModifierMask = [.command, .shift]
@@ -913,6 +1380,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "显示")
+        viewMenu.addItem(withTitle: "显示 / 隐藏 SD 卡与目录面板", action: #selector(toggleBrowserDrawer(_:)), keyEquivalent: "b")
+        viewMenu.addItem(withTitle: "上一个拍摄目录", action: #selector(prevFolderMenuAction(_:)), keyEquivalent: "[")
+        viewMenu.addItem(withTitle: "下一个拍摄目录", action: #selector(nextFolderMenuAction(_:)), keyEquivalent: "]")
+        viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "适应窗口大小", action: #selector(fitToWindowAction(_:)), keyEquivalent: "0")
         viewMenu.addItem(withTitle: "100% 原始像素 (1:1)", action: #selector(actualPixelsAction(_:)), keyEquivalent: "1")
         viewMenu.addItem(.separator())

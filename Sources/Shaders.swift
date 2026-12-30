@@ -64,18 +64,19 @@ enum MetalShaders {
         return rgb * (compressedPeak / peak);
     }
 
-    // Sample photo at an arbitrary UV + mip LOD, blending cleanly into bgColor outside [0, 1]^2
-    inline float3 samplePhotoAtLOD(texture2d<float, access::sample> photoTex,
-                                   sampler linearSampler,
-                                   float2 uv,
-                                   float lod,
-                                   float2 texSize,
-                                   float screenPxPerTexel,
-                                   float3 bgColor) {
+    // Smoothly sample photo with blur-matched soft border feathering (eliminates multi-copy edge ghosting!)
+    inline float3 sampleBlurredPhotoTap(texture2d<float, access::sample> photoTex,
+                                        sampler linearSampler,
+                                        float2 uv,
+                                        float lod,
+                                        float2 texSize,
+                                        float screenPxPerTexel,
+                                        float edgeFeatherPx,
+                                        float3 bgColor) {
         float2 pixelCoord = uv * texSize;
         float2 distToEdgeTexels = min(pixelCoord, texSize - pixelCoord);
         float minEdgeScreenPx = min(distToEdgeTexels.x, distToEdgeTexels.y) * screenPxPerTexel;
-        float cov = smoothstep(-0.5, 0.5, minEdgeScreenPx);
+        float cov = smoothstep(-edgeFeatherPx, edgeFeatherPx, minEdgeScreenPx);
         if (cov <= 0.0001) {
             return bgColor;
         }
@@ -118,43 +119,50 @@ enum MetalShaders {
             sharpHDR = mix(bgColor, max(sampled.rgb, float3(0.0)), borderCoverage * u.imageOpacity);
         }
 
-        // 2) Seamless borderless iOS 27-style progressive frosted glass canopy at top of viewport
-        //    (Zero box outline, zero seam behind traffic lights, gentle non-darkening airy veil!)
+        // 2) Seamless creamy optical Gaussian progressive blur at top of viewport
+        //    Uses a Nyquist-matched 25-tap Vogel Golden-Angle Gaussian disk + soft border feathering
+        //    so high-contrast photo edges melt smoothly with ZERO stacked ghost copies!
         float3 displayHDR = sharpHDR;
         if (u.topEdgeGlassPx > 1.0 && in.position.y < u.topEdgeGlassPx) {
             float tLinear = clamp(1.0 - in.position.y / u.topEdgeGlassPx, 0.0, 1.0);
-            // Smooth S-curve dissolution so there is zero visible lower edge!
             float t = tLinear * tLinear * (3.0 - 2.0 * tLinear);
 
-            float blurRadiusPx = t * t * 22.0; // 0 px at bottom edge -> ~11 pt dreamy optical blur at very top
+            float blurRadiusPx = t * t * 24.0;
+            // Match mipmap pre-filter footprint to inter-tap distance (~0.42 * R) so taps overlap smoothly (zero ghosting!)
             float baseLod = max(0.0, -log2(max(u.screenPixelsPerTexel, 1e-4)));
-            float blurLod = baseLod + log2(1.0 + blurRadiusPx * 0.55);
+            float tapFootprintPx = max(1.0, blurRadiusPx * 0.48);
+            float blurLod = baseLod + log2(tapFootprintPx);
+            float edgeFeatherPx = max(0.5, blurRadiusPx * 0.65);
+
             float2 uvPerPx = u.uvSpan / max(u.viewportSizePx, float2(1.0));
             float2 radUV = uvPerPx * blurRadiusPx;
 
-            // 13-tap circular optical disk kernel
-            const float2 offsets[12] = {
-                float2( 1.000,  0.000), float2( 0.707,  0.707), float2( 0.000,  1.000), float2(-0.707,  0.707),
-                float2(-1.000,  0.000), float2(-0.707, -0.707), float2( 0.000, -1.000), float2( 0.707, -0.707),
-                float2( 0.450,  0.220), float2(-0.220,  0.450), float2(-0.450, -0.220), float2( 0.220, -0.450)
-            };
+            // 25-tap Golden-Angle Vogel Spiral with true Gaussian radial weights exp(-2.2 * r^2)
+            constexpr int kTapCount = 25;
+            constexpr float kGoldenAngle = 2.39996323; // pi * (3 - sqrt(5))
+            float3 acc = float3(0.0);
+            float wSum = 0.0;
 
-            float3 acc = samplePhotoAtLOD(photoTex, trilinearAnisoSampler, in.uv, blurLod, u.texSize, u.screenPixelsPerTexel, bgColor) * 2.0;
-            float wSum = 2.0;
-            for (int k = 0; k < 12; k++) {
-                float w = (k < 8) ? 1.0 : 1.35;
-                acc += samplePhotoAtLOD(photoTex, trilinearAnisoSampler, in.uv + offsets[k] * radUV, blurLod, u.texSize, u.screenPixelsPerTexel, bgColor) * w;
+            for (int i = 0; i < kTapCount; i++) {
+                float fi = (float(i) + 0.5) / float(kTapCount);
+                float r = sqrt(fi); // uniform disk density in [0, 1]
+                float theta = float(i) * kGoldenAngle;
+                float2 offset = float2(cos(theta), sin(theta)) * (r * radUV);
+                float w = exp(-2.4 * fi); // smooth Gaussian kernel
+                acc += sampleBlurredPhotoTap(
+                    photoTex, trilinearAnisoSampler,
+                    in.uv + offset, blurLod, u.texSize, u.screenPixelsPerTexel, edgeFeatherPx, bgColor
+                ) * w;
                 wSum += w;
             }
-            float3 blurred = acc / wSum;
+            float3 blurred = acc / max(wSum, 1e-5);
 
-            // Keep midtones/shadows completely airy & bright, while gently taming blinding white >0.55 highlights
-            // under the top text row to pearl frosted glass (~0.75) so white text stays readable over sunlit skies!
+            // Keep midtones/shadows airy & bright while gently taming blinding >0.52 white skies under top text
             float3 glassTint = rollOffHighlights(blurred, 0.52, 0.78);
             glassTint *= mix(1.0, 0.90, t * t);
             glassTint += float3(0.010, 0.011, 0.013) * (t * t);
 
-            float blend = smoothstep(0.0, 0.55, t);
+            float blend = smoothstep(0.0, 0.50, t);
             displayHDR = mix(sharpHDR, glassTint, blend);
         }
 

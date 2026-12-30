@@ -19,6 +19,15 @@ struct LoadedPhoto: @unchecked Sendable {
     let decodeMilliseconds: Double
 }
 
+struct PhotoCaptureInfoRow {
+    let label: String
+    let value: String
+}
+
+struct PhotoCaptureInfo {
+    let rows: [PhotoCaptureInfoRow]
+}
+
 enum RAWLoaderError: LocalizedError {
     case unsupportedFile(String)
     case textureCreationFailed
@@ -759,5 +768,150 @@ final class RAWImageLoader: @unchecked Sendable {
         }
 
         return (texture, targetW, targetH, peakLum)
+    }
+
+    func readCaptureInfo(url: URL) -> PhotoCaptureInfo {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            return PhotoCaptureInfo(rows: [])
+        }
+
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let exifAux = props[kCGImagePropertyExifAuxDictionary] as? [CFString: Any]
+
+        var rows: [PhotoCaptureInfoRow] = []
+
+        let make = cleanedText(tiff?[kCGImagePropertyTIFFMake] as? String)
+        let model = cleanedText(tiff?[kCGImagePropertyTIFFModel] as? String)
+        if let model {
+            if let make, !model.localizedCaseInsensitiveContains(make) {
+                rows.append(PhotoCaptureInfoRow(label: "机身", value: "\(make) \(model)"))
+            } else {
+                rows.append(PhotoCaptureInfoRow(label: "机身", value: model))
+            }
+        } else if let make {
+            rows.append(PhotoCaptureInfoRow(label: "机身", value: make))
+        }
+
+        let lensModel = cleanedLensText(exif?[kCGImagePropertyExifLensModel] as? String)
+            ?? cleanedLensText(exifAux?[kCGImagePropertyExifAuxLensModel] as? String)
+        if let lensModel {
+            rows.append(PhotoCaptureInfoRow(label: "镜头", value: lensModel))
+        }
+
+        if let aperture = positiveNumber(exif?[kCGImagePropertyExifFNumber]) {
+            rows.append(PhotoCaptureInfoRow(label: "光圈", value: formatAperture(aperture)))
+        }
+
+        if let exposureTime = positiveNumber(exif?[kCGImagePropertyExifExposureTime]) {
+            rows.append(PhotoCaptureInfoRow(label: "快门", value: formatShutterSpeed(exposureTime)))
+        }
+
+        if let iso = firstISO(exif?[kCGImagePropertyExifISOSpeedRatings]) {
+            rows.append(PhotoCaptureInfoRow(label: "ISO", value: "\(iso)"))
+        }
+
+        if let focalLength = positiveNumber(exif?[kCGImagePropertyExifFocalLength]) {
+            rows.append(PhotoCaptureInfoRow(label: "焦距", value: formatFocalLength(focalLength)))
+        }
+
+        if let exposureBias = numberValue(exif?[kCGImagePropertyExifExposureBiasValue]), abs(exposureBias) >= 0.05 {
+            rows.append(PhotoCaptureInfoRow(label: "曝光补偿", value: formatExposureBias(exposureBias)))
+        }
+
+        if let capturedAt = cleanedText(exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
+            ?? cleanedText(tiff?[kCGImagePropertyTIFFDateTime] as? String) {
+            rows.append(PhotoCaptureInfoRow(label: "拍摄时间", value: formatCaptureDate(capturedAt)))
+        }
+
+        let metadata = readMetadata(url: url)
+        if metadata.width > 0 && metadata.height > 0 {
+            rows.append(PhotoCaptureInfoRow(label: "尺寸", value: "\(metadata.width)×\(metadata.height)"))
+        }
+
+        return PhotoCaptureInfo(rows: rows)
+    }
+
+    private func cleanedText(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func cleanedLensText(_ raw: String?) -> String? {
+        guard let text = cleanedText(raw) else { return nil }
+        if text == "----" { return nil }
+        if text.localizedCaseInsensitiveContains("0mm F0.0") { return nil }
+        return text
+    }
+
+    private func numberValue(_ raw: Any?) -> Double? {
+        if let number = raw as? NSNumber {
+            return number.doubleValue
+        }
+        if let value = raw as? Double {
+            return value
+        }
+        return nil
+    }
+
+    private func positiveNumber(_ raw: Any?) -> Double? {
+        guard let value = numberValue(raw), value > 0 else { return nil }
+        return value
+    }
+
+    private func firstISO(_ raw: Any?) -> Int? {
+        if let values = raw as? [Any] {
+            for value in values {
+                if let number = numberValue(value), number > 0 {
+                    return Int(number.rounded())
+                }
+            }
+        }
+        if let number = numberValue(raw), number > 0 {
+            return Int(number.rounded())
+        }
+        return nil
+    }
+
+    private func formatAperture(_ value: Double) -> String {
+        if abs(value - value.rounded()) < 0.05 {
+            return String(format: "f/%.0f", value)
+        }
+        return String(format: "f/%.1f", value)
+    }
+
+    private func formatShutterSpeed(_ seconds: Double) -> String {
+        if seconds >= 1 {
+            if abs(seconds - seconds.rounded()) < 0.05 {
+                return String(format: "%.0f 秒", seconds)
+            }
+            return String(format: "%.1f 秒", seconds)
+        }
+        let denominator = max(1, Int((1.0 / seconds).rounded()))
+        return "1/\(denominator) 秒"
+    }
+
+    private func formatFocalLength(_ value: Double) -> String {
+        if abs(value - value.rounded()) < 0.05 {
+            return String(format: "%.0f mm", value)
+        }
+        return String(format: "%.1f mm", value)
+    }
+
+    private func formatExposureBias(_ value: Double) -> String {
+        String(format: "%+.1f EV", value)
+    }
+
+    private func formatCaptureDate(_ raw: String) -> String {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        guard let date = parser.date(from: raw) else { return raw }
+        let printer = DateFormatter()
+        printer.locale = Locale(identifier: "zh_CN")
+        printer.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return printer.string(from: date)
     }
 }
