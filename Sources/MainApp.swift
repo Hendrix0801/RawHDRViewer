@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+import Darwin
 import Metal
 import UniformTypeIdentifiers
 
@@ -1064,20 +1065,160 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return src
     }
 
-    private func ejectSDCard(volumeURL: URL) {
-        // Free active cache first so macOS doesn't complain the volume is busy
-        loader.cancelPrefetch()
-        loader.pruneCache(keeping: [])
+    private nonisolated static func detectLockingProcesses(for volumeURL: URL) -> [(app: String, file: String)] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        proc.arguments = ["-F", "cn", "-w", "--", volumeURL.path]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
 
         do {
-            try NSWorkspace.shared.unmountAndEjectDevice(at: volumeURL)
-            refreshMediaSources(autoSelectSDIfNoneActive: false)
+            try proc.run()
         } catch {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "无法推出 \(volumeURL.lastPathComponent)"
-            alert.informativeText = error.localizedDescription
-            alert.beginSheetModal(for: window)
+            return []
+        }
+
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard let output = String(data: data, encoding: .utf8), !output.isEmpty else { return [] }
+
+        var results: [(app: String, file: String)] = []
+        var seen = Set<String>()
+        var currentCmd = ""
+        for rawLine in output.split(separator: "\n") {
+            let line = String(rawLine)
+            if line.hasPrefix("c") {
+                currentCmd = String(line.dropFirst())
+            } else if line.hasPrefix("n"), !currentCmd.isEmpty {
+                let path = String(line.dropFirst())
+                let fileName = URL(fileURLWithPath: path).lastPathComponent
+                let displayApp: String
+                switch currentCmd {
+                case "Preview": displayApp = "预览 (Preview)"
+                case "Finder": displayApp = "访达 (Finder)"
+                case "mds", "mds_stores": displayApp = "Spotlight 索引 (\(currentCmd))"
+                case "QuickLookUIService", "quicklookd": displayApp = "快速查看 (QuickLook)"
+                default: displayApp = currentCmd
+                }
+                let key = "\(displayApp)|\(fileName)"
+                if seen.insert(key).inserted {
+                    results.append((displayApp, fileName))
+                    if results.count >= 5 { break }
+                }
+            }
+        }
+        return results
+    }
+
+    private func ejectSDCard(volumeURL: URL, force: Bool = false) {
+        // Free active cache & security-scoped access first so our own app never holds the volume busy
+        loader.cancelPrefetch()
+        loader.pruneCache(keeping: [])
+        if let scoped = activeScopedFolderURL, scoped.path.hasPrefix(volumeURL.path) {
+            scoped.stopAccessingSecurityScopedResource()
+            activeScopedFolderURL = nil
+        }
+
+        let volName = volumeURL.lastPathComponent
+        // Resolve the underlying BSD device node (e.g. /dev/disk4s1) before unmounting so `diskutil eject` still works after unmount!
+        var deviceIdentifier = volumeURL.path
+        var fsStat = statfs()
+        if statfs(volumeURL.path, &fsStat) == 0 {
+            let devName = withUnsafePointer(to: &fsStat.f_mntfromname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MNAMELEN)) {
+                    String(cString: $0)
+                }
+            }
+            if !devName.isEmpty {
+                deviceIdentifier = devName
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if force {
+                let unmountProc = Process()
+                unmountProc.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+                unmountProc.arguments = ["unmountDisk", "force", deviceIdentifier]
+                let errPipe = Pipe()
+                unmountProc.standardOutput = FileHandle.nullDevice
+                unmountProc.standardError = errPipe
+                var forceError: String?
+                do {
+                    try unmountProc.run()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    unmountProc.waitUntilExit()
+                    if unmountProc.terminationStatus != 0 {
+                        forceError = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        let ejectProc = Process()
+                        ejectProc.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+                        ejectProc.arguments = ["eject", deviceIdentifier]
+                        ejectProc.standardOutput = FileHandle.nullDevice
+                        ejectProc.standardError = FileHandle.nullDevice
+                        try? ejectProc.run()
+                        ejectProc.waitUntilExit()
+                    }
+                } catch {
+                    forceError = error.localizedDescription
+                }
+
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    if let msg = forceError, !msg.isEmpty {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "强制推出「\(volName)」失败"
+                        alert.informativeText = msg
+                        alert.beginSheetModal(for: self.window)
+                    } else {
+                        self.refreshMediaSources(autoSelectSDIfNoneActive: false)
+                    }
+                }
+                return
+            }
+
+            do {
+                try NSWorkspace.shared.unmountAndEjectDevice(at: volumeURL)
+                Task { @MainActor in
+                    self?.refreshMediaSources(autoSelectSDIfNoneActive: false)
+                }
+            } catch {
+                let nsErr = error as NSError
+                let isBusy = (nsErr.code == -47) || (nsErr.underlyingErrors.contains { ($0 as NSError).code == -47 })
+                let blockers = Self.detectLockingProcesses(for: volumeURL)
+
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    if !blockers.isEmpty {
+                        alert.messageText = "无法推出「\(volName)」：正被其他应用占用"
+                        let lines = blockers.map { "• \($0.app) — \($0.file)" }.joined(separator: "\n")
+                        alert.informativeText = "以下应用正在打开该 SD 卡上的文件：\n\(lines)\n\n请先关闭这些文件后点击「重试推出」，或直接强制推出。"
+                    } else if isBusy {
+                        alert.messageText = "无法推出「\(volName)」：文件正在被占用"
+                        alert.informativeText = "有其他应用或系统进程（如预览、Spotlight 索引）正在访问这张 SD 卡。\n你可以稍候重试，或直接强制推出。"
+                    } else {
+                        alert.messageText = "无法推出「\(volName)」"
+                        alert.informativeText = error.localizedDescription
+                    }
+                    alert.addButton(withTitle: "重试推出")
+                    alert.addButton(withTitle: "强制推出")
+                    alert.addButton(withTitle: "取消")
+
+                    alert.beginSheetModal(for: self.window) { [weak self] response in
+                        switch response {
+                        case .alertFirstButtonReturn:
+                            self?.ejectSDCard(volumeURL: volumeURL, force: false)
+                        case .alertSecondButtonReturn:
+                            self?.ejectSDCard(volumeURL: volumeURL, force: true)
+                        default:
+                            break
+                        }
+                    }
+                }
+            }
         }
     }
 
