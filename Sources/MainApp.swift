@@ -719,7 +719,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let row2 = TransparentTopDragView(frame: NSRect(x: 0, y: 0, width: 980, height: row2Height))
         row2.mainWindow = window
 
-        // 1) Left section: Clean Apple-HIG circular Liquid Glass sidebar toggle + Folder Nav + Filename
+        // 1) Left section: Clean Apple-HIG circular Liquid Glass Home + Sidebar toggle + Folder Nav + Filename
+        let homeButton = FloatingGlassActionButton()
+        homeButton.target = self
+        homeButton.action = #selector(returnToHomeAction(_:))
+        homeButton.toolTip = "返回首页重新选择照片、文件夹或 SD 卡"
+        homeButton.setContent(text: "", symbolName: "house", color: NSColor(white: 1.0, alpha: 0.92))
+        let homeGlassWrapper = wrapInLiquidGlassCapsule(homeButton, width: 28, height: 28, tint: nil)
+
         sidebarToggleButton = FloatingGlassActionButton()
         sidebarToggleButton.target = self
         sidebarToggleButton.action = #selector(toggleBrowserDrawer(_:))
@@ -760,10 +767,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         fileNameLabel = makeFloatingTextLabel(width: 132, alignment: .left, size: 13, weight: .semibold, alpha: 1.0)
 
-        let leftStack = NSStackView(views: [sidebarGlassWrapper, navStack, fileNameLabel])
+        let leftStack = NSStackView(views: [homeGlassWrapper, sidebarGlassWrapper, navStack, fileNameLabel])
         leftStack.orientation = .horizontal
         leftStack.alignment = .centerY
         leftStack.spacing = 10
+        leftStack.setCustomSpacing(6, after: homeGlassWrapper)
         leftStack.setCustomSpacing(12, after: sidebarGlassWrapper)
         leftStack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1010,9 +1018,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func wireBrowserDrawerCallbacks() {
         browserDrawer.onSelectSource = { [weak self] source in
             self?.selectMediaSource(source, openFirstFolder: true)
-        }
-        browserDrawer.onRequestAddFolder = { [weak self] in
-            self?.openFolderAction(nil)
         }
         browserDrawer.onRequestEjectVolume = { [weak self] volumeURL in
             self?.ejectSDCard(volumeURL: volumeURL)
@@ -1378,6 +1383,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func returnToHomeAction(_ sender: Any?) {
+        activeSource = nil
+        clearLoadedSessionToWelcome(hideDrawer: true)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(canvasView)
+    }
+
     @objc private func toggleBrowserDrawer(_ sender: Any?) {
         if browserDrawer.isVisible {
             browserDrawer.hide(animated: true)
@@ -1657,6 +1669,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenuItem = NSMenuItem()
         mainMenu.addItem(fileMenuItem)
         let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(withTitle: "返回首页", action: #selector(returnToHomeAction(_:)), keyEquivalent: "H")
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "读取已挂载的相机 SD 卡", action: #selector(openFirstSDCardAction(_:)), keyEquivalent: "d")
         fileMenu.addItem(withTitle: "打开照片或文件夹…", action: #selector(openDocument(_:)), keyEquivalent: "o")
         let openFolderItem = NSMenuItem(title: "打开 RAW 文件夹…", action: #selector(openFolderAction(_:)), keyEquivalent: "O")

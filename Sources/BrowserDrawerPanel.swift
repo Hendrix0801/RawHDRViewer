@@ -105,7 +105,6 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
     // UI Controls
     private var sourcePopup: NSPopUpButton!
     private var ejectButton: NSButton!
-    private var addFolderButton: NSButton!
     private var sortOrderButton: NSButton!
     private var viewModeSegment: NSSegmentedControl!
     private var folderStatusLabel: NSTextField!
@@ -150,7 +149,6 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
 
     // Callbacks to AppDelegate
     var onSelectSource: ((MediaSource) -> Void)?
-    var onRequestAddFolder: (() -> Void)?
     var onRequestEjectVolume: ((URL) -> Void)?
     var onRequestSortToggle: ((Bool) -> Void)?
     var onSelectFolder: ((PhotoFolderItem) -> Void)?
@@ -315,7 +313,7 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         sourcePopup.removeAllItems()
 
         if newSources.isEmpty {
-            sourcePopup.addItem(withTitle: "未检测到 SD 卡 — 点右侧添加目录")
+            sourcePopup.addItem(withTitle: "未检测到已挂载 SD 卡")
             sourcePopup.isEnabled = false
             ejectButton.isHidden = true
             activeSourceIndex = -1
@@ -386,7 +384,7 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
     private func buildUI() {
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 640))
 
-        // 1) Top Source Picker Bar (SD Card / Local Root + Eject + Add Folder)
+        // 1) Top Source Picker Bar (SD Card / Active Root + Eject)
         sourcePopup = NSPopUpButton(frame: .zero, pullsDown: false)
         sourcePopup.controlSize = .small
         sourcePopup.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
@@ -401,12 +399,7 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         ejectButton.toolTip = "安全推出当前 SD 卡"
         ejectButton.isHidden = true
 
-        addFolderButton = NSButton(image: NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: "打开其他目录")!, target: self, action: #selector(addFolderClicked(_:)))
-        addFolderButton.bezelStyle = .rounded
-        addFolderButton.controlSize = .small
-        addFolderButton.toolTip = "打开其他本地照片根目录 (⌘⇧O)"
-
-        let topBar = NSStackView(views: [sourcePopup, ejectButton, addFolderButton])
+        let topBar = NSStackView(views: [sourcePopup, ejectButton])
         topBar.orientation = .horizontal
         topBar.alignment = .centerY
         topBar.spacing = 6
@@ -654,10 +647,6 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         activeSourceIndex = idx
         ejectButton.isHidden = !sources[idx].isRemovableVolume
         onSelectSource?(sources[idx])
-    }
-
-    @objc private func addFolderClicked(_ sender: Any?) {
-        onRequestAddFolder?()
     }
 
     @objc private func ejectClicked(_ sender: Any?) {
