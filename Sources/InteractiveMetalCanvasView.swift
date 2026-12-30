@@ -363,7 +363,34 @@ final class InteractiveMetalCanvasView: NSView {
     }
 
     // MARK: - Public Photo Presentation API
+    func clearPhoto() {
+        cancelAllAnimations()
+        currentTexture = nil
+        displayTexture = nil
+        fullTexture = nil
+        currentTextureIsFullPixel = false
+        fullPixelRequestInFlight = false
+        imageWidth = 1.0
+        imageHeight = 1.0
+        currentFileName = ""
+        isPreviewDecoding = false
+        isRAWPhoto = false
+        peakHDRLuminance = 1.0
+        activeContentHeadroom = 1.0
+        zoom = 1.0
+        offset = .zero
+        hdrMixCurrent = 0.0
+        hdrMixTarget = 0.0
+        hdrRampHoldTimer = 0.0
+        imageOpacity = 0.0
+        syncLayerHardwareEDRState(engageXDR: false)
+        displayLink?.isPaused = true
+        renderSingleFrame()
+        notifyHUD(force: true)
+    }
+
     func displayLoadedPhoto(_ photo: LoadedPhoto, preserveCameraIfSameURL: Bool) {
+        let wasEmpty = (currentTexture == nil)
         let isUpgradeFromPreview = preserveCameraIfSameURL && (currentFileName == photo.url.lastPathComponent) && currentTexture != nil
 
         let wasPreview = isPreviewDecoding
@@ -398,7 +425,9 @@ final class InteractiveMetalCanvasView: NSView {
             cancelAllAnimations()
             zoom = 1.0
             offset = .zero
-            imageOpacity = 1.0
+            // Silky 120Hz bloom-in when transitioning from empty welcome screen -> first photo;
+            // subsequent photo-to-photo flips remain instant for rapid culling.
+            imageOpacity = wasEmpty ? 0.0 : 1.0
             hdrMixCurrent = hdrEnabled ? 1.0 : 0.0
             hdrMixTarget = hdrEnabled ? 1.0 : 0.0
         } else {
@@ -883,11 +912,13 @@ final class InteractiveMetalCanvasView: NSView {
         var keepAlive = false
         var shouldRender = needsRedraw
 
-        if imageOpacity < 0.999 {
-            imageOpacity = min(1.0, imageOpacity + Float(dt * 9.0))
+        if currentTexture != nil && imageOpacity < 0.999 {
+            let alpha = Float(1.0 - exp(-12.0 * dt))
+            imageOpacity += (1.0 - imageOpacity) * alpha
+            if imageOpacity > 0.995 { imageOpacity = 1.0 }
             keepAlive = true
             shouldRender = true
-        } else {
+        } else if currentTexture != nil {
             imageOpacity = 1.0
         }
 

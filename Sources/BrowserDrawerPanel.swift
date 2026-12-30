@@ -141,8 +141,11 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         }
     }
 
+    private var isDrawerOpen: Bool = false
+    private var visibilityGeneration: UInt64 = 0
+
     var isVisible: Bool {
-        panel.parent != nil && panel.isVisible
+        isDrawerOpen
     }
 
     // Callbacks to AppDelegate
@@ -194,24 +197,8 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         updateSortButtonAppearance()
     }
 
-    // MARK: - Window Attach / Reposition
-    func show(attachedTo parentWindow: NSWindow) {
-        if panel.parent == nil {
-            parentWindow.addChildWindow(panel, ordered: .above)
-        }
-        reposition(relativeTo: parentWindow)
-        panel.orderFront(nil)
-    }
-
-    func hide() {
-        if let parent = panel.parent {
-            parent.removeChildWindow(panel)
-        }
-        panel.orderOut(nil)
-    }
-
-    func reposition(relativeTo parentWindow: NSWindow) {
-        guard panel.parent != nil else { return }
+    // MARK: - Window Attach / Reposition (Apple-grade Liquid Glass Slide & Fade)
+    private func targetDrawerFrame(for parentWindow: NSWindow) -> NSRect {
         let winFrame = parentWindow.frame
         let isFullScreen = parentWindow.styleMask.contains(.fullScreen)
         let drawerWidth: CGFloat = (viewMode == .grid) ? 356.0 : 316.0
@@ -221,13 +208,102 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         let h = max(260.0, winFrame.height - topOffset - bottomInset)
         let w = min(drawerWidth, max(260.0, winFrame.width * 0.42))
 
-        let frame = NSRect(
+        return NSRect(
             x: round(winFrame.minX + sideInset),
             y: round(winFrame.minY + bottomInset),
             width: round(w),
             height: round(h)
         )
-        if panel.frame != frame {
+    }
+
+    func show(attachedTo parentWindow: NSWindow, animated: Bool = true) {
+        visibilityGeneration &+= 1
+        let wasOpen = isDrawerOpen && panel.parent != nil && panel.isVisible
+        isDrawerOpen = true
+
+        let target = targetDrawerFrame(for: parentWindow)
+        if panel.parent == nil {
+            parentWindow.addChildWindow(panel, ordered: .above)
+        }
+
+        guard animated && !wasOpen else {
+            panel.alphaValue = 1.0
+            if panel.frame != target {
+                panel.setFrame(target, display: true)
+                updateGridItemSize()
+            }
+            panel.orderFront(nil)
+            return
+        }
+
+        var startFrame = target
+        startFrame.origin.x -= 26.0
+        panel.alphaValue = 0.0
+        panel.setFrame(startFrame, display: true)
+        updateGridItemSize()
+        panel.orderFront(nil)
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.36
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+            ctx.allowsImplicitAnimation = true
+            panel.animator().setFrame(target, display: true)
+            panel.animator().alphaValue = 1.0
+        }
+    }
+
+    func hide(animated: Bool = true) {
+        visibilityGeneration &+= 1
+        let gen = visibilityGeneration
+        let wasAttached = (panel.parent != nil)
+        isDrawerOpen = false
+
+        guard animated && wasAttached && panel.isVisible else {
+            if let parent = panel.parent {
+                parent.removeChildWindow(panel)
+            }
+            panel.alphaValue = 0.0
+            panel.orderOut(nil)
+            return
+        }
+
+        var endFrame = panel.frame
+        endFrame.origin.x -= 22.0
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.8, 1.0)
+            ctx.allowsImplicitAnimation = true
+            panel.animator().setFrame(endFrame, display: true)
+            panel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self = self, self.visibilityGeneration == gen, !self.isDrawerOpen else { return }
+                if let parent = self.panel.parent {
+                    parent.removeChildWindow(self.panel)
+                }
+                self.panel.orderOut(nil)
+            }
+        })
+    }
+
+    func reposition(relativeTo parentWindow: NSWindow, animated: Bool = false) {
+        guard isDrawerOpen, panel.parent != nil else { return }
+        let frame = targetDrawerFrame(for: parentWindow)
+        guard panel.frame != frame else { return }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.allowsImplicitAnimation = true
+                panel.animator().setFrame(frame, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    self?.updateGridItemSize()
+                }
+            })
+        } else {
             panel.setFrame(frame, display: true)
             updateGridItemSize()
         }
@@ -525,7 +601,7 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         photoListScrollView.isHidden = (viewMode != .list)
         photoGridScrollView.isHidden = (viewMode != .grid)
         if let parent = panel.parent {
-            reposition(relativeTo: parent)
+            reposition(relativeTo: parent, animated: panel.isVisible)
         }
         updateGridItemSize()
         syncScrollToActivePhoto()

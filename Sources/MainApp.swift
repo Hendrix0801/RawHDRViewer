@@ -297,8 +297,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.makeFirstResponder(canvasView)
     }
 
-    private func setupEmptyStateOverlay(in parent: NSView) {
+    private func setupEmptyStateOverlay(in parent: NSView, animated: Bool = false) {
+        if let existing = emptyOverlayView {
+            existing.removeFromSuperview()
+        }
+
         let container = NSView()
+        container.wantsLayer = true
         container.translatesAutoresizingMaskIntoConstraints = false
         parent.addSubview(container)
 
@@ -351,6 +356,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
 
         self.emptyOverlayView = container
+
+        if animated {
+            container.alphaValue = 0.0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.28
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+                ctx.allowsImplicitAnimation = true
+                container.animator().alphaValue = 1.0
+            }
+        }
+    }
+
+    private func dismissEmptyStateOverlayAnimated() {
+        guard let empty = emptyOverlayView else { return }
+        emptyOverlayView = nil
+        emptySDCardButton = nil
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.20
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+            ctx.allowsImplicitAnimation = true
+            empty.animator().alphaValue = 0.0
+        }, completionHandler: {
+            Task { @MainActor in
+                // Remove from canvasView completely so 16-bit XDR Metal scanout keeps zero subviews!
+                empty.removeFromSuperview()
+            }
+        })
+    }
+
+    private func presentHUDWindowAnimated() {
+        guard hudWindow.parent == nil else { return }
+        window.addChildWindow(hudWindow, ordered: .above)
+        repositionChildOverlays()
+
+        let targetFrame = hudWindow.frame
+        var startFrame = targetFrame
+        startFrame.origin.y += 8.0
+        hudWindow.alphaValue = 0.0
+        hudWindow.setFrame(startFrame, display: true)
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.30
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+            ctx.allowsImplicitAnimation = true
+            hudWindow.animator().setFrame(targetFrame, display: true)
+            hudWindow.animator().alphaValue = 1.0
+        }
+    }
+
+    private func dismissHUDWindowAnimated() {
+        guard hudWindow.parent != nil else { return }
+        let targetWindow = hudWindow!
+        var endFrame = targetWindow.frame
+        endFrame.origin.y += 6.0
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+            ctx.allowsImplicitAnimation = true
+            targetWindow.animator().setFrame(endFrame, display: true)
+            targetWindow.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self = self, self.photoURLs.isEmpty else { return }
+                if let parent = targetWindow.parent {
+                    parent.removeChildWindow(targetWindow)
+                }
+                targetWindow.orderOut(nil)
+                targetWindow.alphaValue = 1.0
+            }
+        })
+    }
+
+    private func clearLoadedSessionToWelcome(hideDrawer: Bool) {
+        _ = loader.nextGeneration()
+        loader.cancelPrefetch()
+        loader.pruneCache(keeping: [])
+
+        activeFolderURL = nil
+        activeFolders = []
+        photoURLs = []
+        currentIndex = 0
+
+        browserDrawer.updateFolders([], activeURL: nil)
+        browserDrawer.updatePhotos([], activeIndex: 0, folderChanged: true)
+        if hideDrawer && browserDrawer.isVisible {
+            browserDrawer.hide(animated: true)
+            updateSidebarButtonTint()
+        }
+
+        canvasView.clearPhoto()
+        dismissHUDWindowAnimated()
+        window.title = "RAW HDR Viewer"
+
+        if emptyOverlayView == nil {
+            setupEmptyStateOverlay(in: canvasView, animated: true)
+            if let sdBtn = emptySDCardButton {
+                if let firstSD = sdManager.detectMountedCameraVolumes().first {
+                    sdBtn.title = "读取 SD 卡：\(firstSD.displayName)"
+                    sdBtn.isHidden = false
+                } else {
+                    sdBtn.isHidden = true
+                }
+            }
+        }
     }
 
     // MARK: - Borderless Top Overlay (iOS 27 Progressive Glass Typography + Individual Liquid Glass Controls)
@@ -825,14 +936,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateHUD(_ state: CanvasHUDState) {
         if state.hasPhoto {
-            if let empty = emptyOverlayView {
-                empty.removeFromSuperview()
-                emptyOverlayView = nil
-                emptySDCardButton = nil
-            }
+            dismissEmptyStateOverlayAnimated()
             if hudWindow.parent == nil {
-                window.addChildWindow(hudWindow, ordered: .above)
-                repositionChildOverlays()
+                presentHUDWindowAnimated()
             }
         } else {
             return
@@ -982,19 +1088,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // If active source was an ejected SD card, clear it cleanly
+        // Detect if the previously active source (e.g. an ejected SD card) disappeared,
+        // or if the currently displayed photo's file vanished from disk.
+        let activeSourceDisappeared: Bool
         if let current = activeSource, !allSources.contains(where: { $0.id == current.id }) {
+            activeSourceDisappeared = true
             activeSource = allSources.first
-        } else if activeSource == nil && autoSelectSDIfNoneActive {
-            activeSource = allSources.first
+        } else {
+            activeSourceDisappeared = false
+            if activeSource == nil && autoSelectSDIfNoneActive {
+                activeSource = allSources.first
+            }
+        }
+
+        let currentFileDisappeared: Bool = {
+            guard let url = currentPhotoURL else { return false }
+            return !FileManager.default.fileExists(atPath: url.path)
+        }()
+
+        if activeSourceDisappeared || currentFileDisappeared {
+            // Immediately purge stale photo list & canvas from the ejected SD card!
+            _ = loader.nextGeneration()
+            loader.cancelPrefetch()
+            loader.pruneCache(keeping: [])
+            activeFolderURL = nil
+            activeFolders = []
+            photoURLs = []
+            currentIndex = 0
+            browserDrawer.updateFolders([], activeURL: nil)
+            browserDrawer.updatePhotos([], activeIndex: 0, folderChanged: true)
         }
 
         browserDrawer.updateSources(allSources, activeID: activeSource?.id)
+
         if let src = activeSource {
             scanAndDisplayFolders(for: src, newestFirst: browserDrawer.sortNewestFirst, autoOpenFirst: photoURLs.isEmpty)
         } else {
-            activeFolders = []
-            browserDrawer.updateFolders([], activeURL: nil)
+            clearLoadedSessionToWelcome(hideDrawer: true)
         }
     }
 
@@ -1232,22 +1362,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.beginSheetModal(for: window)
             return
         }
+        // Immediate tactile animation: fade out welcome screen + glide Liquid Glass drawer in from left!
+        dismissEmptyStateOverlayAnimated()
         allSources = sdSources + customLocalSources
         selectMediaSource(firstSD, openFirstFolder: true)
         if !browserDrawer.isVisible {
-            browserDrawer.show(attachedTo: window)
+            browserDrawer.show(attachedTo: window, animated: true)
             updateSidebarButtonTint()
         }
     }
 
     @objc private func toggleBrowserDrawer(_ sender: Any?) {
         if browserDrawer.isVisible {
-            browserDrawer.hide()
+            browserDrawer.hide(animated: true)
         } else {
             if activeSource == nil {
                 refreshMediaSources(autoSelectSDIfNoneActive: true)
             }
-            browserDrawer.show(attachedTo: window)
+            browserDrawer.show(attachedTo: window, animated: true)
         }
         updateSidebarButtonTint()
         window.makeKeyAndOrderFront(nil)
@@ -1365,6 +1497,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openPhotoAtCurrentIndex(syncDrawerList: Bool) {
         guard let url = currentPhotoURL else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            refreshMediaSources(autoSelectSDIfNoneActive: false)
+            return
+        }
         let neighbor = neighborPrefetchURL()
 
         if syncDrawerList {
