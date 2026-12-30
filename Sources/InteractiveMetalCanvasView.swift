@@ -715,11 +715,12 @@ final class InteractiveMetalCanvasView: NSView {
                 offset = nextOffset
                 requestInteractiveFrame(updateHUD: true)
             } else {
-                // Mouse wheel (discrete or smooth-scroll utility like LinearMouse/Mos)
+                // Mouse wheel (discrete or smooth-scroll utility like LinearMouse/Mos):
+                // Respect the desktop scroll direction directly so wheel UP = Zoom IN and wheel DOWN = Zoom OUT (Windows Photos feel).
                 let primaryDelta = abs(event.scrollingDeltaY) >= abs(event.deltaY)
                     ? Double(event.scrollingDeltaY)
                     : Double(event.deltaY)
-                let rawDeltaY = event.isDirectionInvertedFromDevice ? -primaryDelta : primaryDelta
+                let rawDeltaY = primaryDelta
                 if abs(rawDeltaY) < 1e-5 { return }
 
                 let zoomStepFactor: Double
