@@ -680,13 +680,11 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
             let item = folders[row]
             let cell = (tableView.makeView(withIdentifier: Self.folderCellID, owner: self) as? NSTableCellView) ?? makeFolderRowCell()
             if let title = cell.viewWithTag(1) as? NSTextField,
-               let sub = cell.viewWithTag(2) as? NSTextField,
                let count = cell.viewWithTag(3) as? NSTextField {
                 title.stringValue = item.displayTitle
-                sub.stringValue = item.subtitle ?? ""
-                sub.isHidden = (item.subtitle == nil)
                 count.stringValue = "\(item.photoCount) 张"
             }
+            cell.toolTip = item.subtitle.map { "\(item.displayTitle)\n\($0)" } ?? item.displayTitle
             return cell
         } else {
             let url = photos[row]
@@ -747,14 +745,11 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
 
         let title = NSTextField(labelWithString: "")
         title.tag = 1
-        title.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        title.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
         title.textColor = NSColor(white: 0.96, alpha: 1.0)
         title.lineBreakMode = .byTruncatingTail
-
-        let sub = NSTextField(labelWithString: "")
-        sub.tag = 2
-        sub.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        sub.textColor = NSColor(white: 0.78, alpha: 0.80)
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let count = NSTextField(labelWithString: "")
         count.tag = 3
@@ -762,11 +757,12 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         count.textColor = NSColor(white: 0.76, alpha: 0.92)
         count.alignment = .right
         count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        count.setContentHuggingPriority(.required, for: .horizontal)
 
-        let rowStack = NSStackView(views: [icon, title, sub, NSView(), count])
+        let rowStack = NSStackView(views: [icon, title, count])
         rowStack.orientation = .horizontal
         rowStack.alignment = .centerY
-        rowStack.spacing = 6
+        rowStack.spacing = 8
         rowStack.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(rowStack)
 

@@ -6,24 +6,25 @@ struct MediaSource: Hashable, Sendable {
     enum Kind: Hashable, Sendable {
         case sdCard(volumeURL: URL)
         case externalDrive(volumeURL: URL)
+        case networkShare(volumeURL: URL)
         case localFolder
     }
 
     let id: String
     let displayName: String
-    let browseRootURL: URL   // e.g. /Volumes/SONY A7M2/DCIM, /Volumes/MyPhotoSSD, or a local root folder
+    let browseRootURL: URL   // e.g. /Volumes/SONY A7M2/DCIM, /Volumes/MyPhotoSSD, /Volumes/192.168.1.22, or local folder
     let kind: Kind
 
     var isRemovableVolume: Bool {
         switch kind {
-        case .sdCard, .externalDrive: return true
+        case .sdCard, .externalDrive, .networkShare: return true
         case .localFolder: return false
         }
     }
 
     var ejectVolumeURL: URL? {
         switch kind {
-        case .sdCard(let vol), .externalDrive(let vol): return vol
+        case .sdCard(let vol), .externalDrive(let vol), .networkShare(let vol): return vol
         case .localFolder: return nil
         }
     }
@@ -32,6 +33,7 @@ struct MediaSource: Hashable, Sendable {
         switch kind {
         case .sdCard: return "SD 卡 · "
         case .externalDrive: return "硬盘 · "
+        case .networkShare: return "局域网 · "
         case .localFolder: return "目录 · "
         }
     }
@@ -40,6 +42,7 @@ struct MediaSource: Hashable, Sendable {
         switch kind {
         case .sdCard: return "读取 SD 卡：\(displayName)"
         case .externalDrive: return "读取移动硬盘：\(displayName)"
+        case .networkShare: return "读取局域网：\(displayName)"
         case .localFolder: return "打开目录：\(displayName)"
         }
     }
@@ -248,6 +251,7 @@ final class SDCardManager {
 
         var sdCards: [MediaSource] = []
         var externalDrives: [MediaSource] = []
+        var networkShares: [MediaSource] = []
 
         for volURL in mounted {
             let path = volURL.path
@@ -258,15 +262,26 @@ final class SDCardManager {
             if vals?.volumeIsBrowsable == false {
                 continue
             }
+            let isLocal = vals?.volumeIsLocal ?? true
             let isInternal = vals?.volumeIsInternal ?? false
             let isRemovable = vals?.volumeIsRemovable ?? false
             let isEjectable = vals?.volumeIsEjectable ?? false
-            // Accept any external drive (!isInternal) OR removable/ejectable built-in SDXC card reader
-            guard !isInternal || isRemovable || isEjectable else {
+            // Accept network shares (!isLocal), external drives (!isInternal), or removable/ejectable SDXC card readers
+            guard !isLocal || !isInternal || isRemovable || isEjectable else {
                 continue
             }
 
             let name = vals?.volumeName ?? volURL.lastPathComponent
+            if !isLocal {
+                networkShares.append(MediaSource(
+                    id: "net:\(volURL.path)",
+                    displayName: name,
+                    browseRootURL: volURL,
+                    kind: .networkShare(volumeURL: volURL)
+                ))
+                continue
+            }
+
             let dcimURL = volURL.appendingPathComponent("DCIM", isDirectory: true)
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: dcimURL.path, isDirectory: &isDir), isDir.boolValue {
@@ -289,7 +304,7 @@ final class SDCardManager {
         let byName: (MediaSource, MediaSource) -> Bool = {
             $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
         }
-        return sdCards.sorted(by: byName) + externalDrives.sorted(by: byName)
+        return sdCards.sorted(by: byName) + externalDrives.sorted(by: byName) + networkShares.sorted(by: byName)
     }
 
     /// Universal arbitrary-depth leaf-up RAW folder discovery algorithm:
