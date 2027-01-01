@@ -51,9 +51,8 @@ final class EXIFInspectorController: NSObject {
         p.appearance = NSAppearance(named: .darkAqua)
         p.isOpaque = false
         p.backgroundColor = .clear
-        // NSGlassEffectView renders its own native squircle depth; disabling legacy NSWindow shadow
-        // prevents macOS WindowServer from drawing a rectangular shadow box behind the rounded corners.
-        p.hasShadow = false
+        // Match BrowserDrawerPanel's exact WindowServer specular rim reflection & glass depth
+        p.hasShadow = true
         p.level = .normal
         p.hidesOnDeactivate = true
         p.collectionBehavior = [.fullScreenAuxiliary]
@@ -267,13 +266,13 @@ final class EXIFInspectorController: NSObject {
         headerRow.spacing = 6
         headerRow.translatesAutoresizingMaskIntoConstraints = false
 
-        // 2) Hero Card (Filename + Meta + Body + Lens)
+        // 2) Hero Card (Filename + Meta + Body + Lens) — light airy inner layer matching left drawer
         let card = NSView()
         card.wantsLayer = true
-        card.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.24).cgColor
+        card.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.12).cgColor
         card.layer?.cornerRadius = 12
         card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor(white: 1.0, alpha: 0.10).cgColor
+        card.layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
         card.translatesAutoresizingMaskIntoConstraints = false
         self.heroCard = card
 
@@ -336,9 +335,9 @@ final class EXIFInspectorController: NSObject {
         scroll.borderType = .noBorder
         scroll.wantsLayer = true
         scroll.layer?.cornerRadius = 12
-        scroll.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.22).cgColor
+        scroll.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.12).cgColor
         scroll.layer?.borderWidth = 0.5
-        scroll.layer?.borderColor = NSColor(white: 1.0, alpha: 0.08).cgColor
+        scroll.layer?.borderColor = NSColor(white: 1.0, alpha: 0.10).cgColor
         scroll.documentView = docView
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -406,10 +405,10 @@ final class EXIFInspectorController: NSObject {
     private func makeExposurePillView(label: String, value: String) -> NSView {
         let box = NSView()
         box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.24).cgColor
+        box.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.12).cgColor
         box.layer?.cornerRadius = 10
         box.layer?.borderWidth = 0.5
-        box.layer?.borderColor = NSColor(white: 1.0, alpha: 0.10).cgColor
+        box.layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
         box.translatesAutoresizingMaskIntoConstraints = false
 
         let valLbl = NSTextField(labelWithString: value)
