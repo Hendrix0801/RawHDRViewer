@@ -127,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loader: RAWImageLoader!
     private var sdManager: SDCardManager!
     private var browserDrawer: BrowserDrawerController!
+    private var exifInspector: EXIFInspectorController!
 
     // Sources & Folder / Playlist State
     private var customLocalSources: [MediaSource] = []
@@ -171,6 +172,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hdrToggleButton: FloatingGlassActionButton!
     private var hdrGlassWrapper: NSView!
     private var cameraRawButton: FloatingGlassActionButton!
+    private var exifToggleButton: FloatingGlassActionButton!
+    private var exifGlassWrapper: NSView!
+    private var currentPeakHDRForEXIF: Float?
+    private var exifFetchGeneration: UInt64 = 0
 
     private var currentPhotoURL: URL? {
         guard currentIndex >= 0 && currentIndex < photoURLs.count else { return nil }
@@ -194,11 +199,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.loader = RAWImageLoader(device: device, commandQueue: queue)
         self.sdManager = SDCardManager()
         self.browserDrawer = BrowserDrawerController()
+        self.exifInspector = EXIFInspectorController()
 
         setupMenuBar()
         setupWindow(device: device, queue: queue)
         setupBorderlessTopOverlay()
         wireBrowserDrawerCallbacks()
+        wireEXIFInspectorCallbacks()
         refreshMediaSources(autoSelectSDIfNoneActive: false)
 
         sdManager.onVolumesChanged = { [weak self] in
@@ -278,6 +285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         canvasView.onToggleBrowser = { [weak self] in
             self?.toggleBrowserDrawer(nil)
+        }
+        canvasView.onToggleEXIF = { [weak self] in
+            self?.toggleEXIFInspector(nil)
         }
         canvasView.onOpenInCameraRaw = { [weak self] in
             self?.openCurrentInCameraRaw(nil)
@@ -454,6 +464,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             browserDrawer.hide(animated: true)
             updateSidebarButtonTint()
         }
+        if exifInspector.isVisible {
+            exifInspector.hide(animated: true)
+            updateEXIFButtonTint()
+        }
+        exifInspector.update(info: nil)
 
         canvasView.clearPhoto()
         dismissHUDWindowAnimated()
@@ -830,7 +845,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tint: NSColor(calibratedRed: 0.12, green: 0.52, blue: 0.96, alpha: 0.16)
         )
 
-        let rightStack = NSStackView(views: [hdrGlassWrapper, cameraRawGlass])
+        exifToggleButton = FloatingGlassActionButton()
+        exifToggleButton.target = self
+        exifToggleButton.action = #selector(toggleEXIFInspector(_:))
+        exifToggleButton.toolTip = "显示 / 隐藏照片 EXIF 拍摄信息 (I / ⌘I)"
+        exifToggleButton.setContent(text: "", symbolName: "info.circle", color: NSColor(white: 1.0, alpha: 0.90))
+        exifGlassWrapper = wrapInLiquidGlassCapsule(exifToggleButton, width: 28, height: 28, tint: nil)
+
+        let rightStack = NSStackView(views: [hdrGlassWrapper, cameraRawGlass, exifGlassWrapper])
         rightStack.orientation = .horizontal
         rightStack.alignment = .centerY
         rightStack.spacing = 8
@@ -934,6 +956,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if browserDrawer.isVisible {
             browserDrawer.reposition(relativeTo: window)
+        }
+        if exifInspector.isVisible {
+            exifInspector.reposition(relativeTo: window)
+        }
+    }
+
+    private func updateEXIFButtonTint() {
+        let open = exifInspector.isVisible
+        exifToggleButton.setContent(
+            text: "",
+            symbolName: open ? "info.circle.fill" : "info.circle",
+            color: NSColor(white: 1.0, alpha: open ? 1.0 : 0.86)
+        )
+        if #available(macOS 26.0, *), let g = exifGlassWrapper as? NSGlassEffectView {
+            g.tintColor = open ? NSColor(white: 0.0, alpha: 0.14) : nil
         }
     }
 
@@ -1104,6 +1141,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "h":
                     self.canvasView.toggleHDRMode()
                     return true
+                case "i":
+                    self.toggleEXIFInspector(nil)
+                    return true
                 case "e":
                     self.openCurrentInCameraRaw(nil)
                     return true
@@ -1112,6 +1152,135 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             return false
+        }
+    }
+
+    private func wireEXIFInspectorCallbacks() {
+        exifInspector.onRequestClose = { [weak self] in
+            self?.toggleEXIFInspector(nil)
+        }
+        exifInspector.onForwardedKeyEvent = { [weak self] event in
+            guard let self = self else { return false }
+            let isCmd = event.modifierFlags.contains(.command)
+            switch event.keyCode {
+            case 48: // Tab
+                self.toggleBrowserDrawer(nil)
+                return true
+            case 123: // Left Arrow
+                self.navigate(by: -1)
+                return true
+            case 124: // Right Arrow
+                self.navigate(by: 1)
+                return true
+            case 126 where isCmd:
+                self.navigateFolder(by: -1)
+                return true
+            case 125 where isCmd:
+                self.navigateFolder(by: 1)
+                return true
+            case 24, 69:
+                self.canvasView.zoomByStepAtCursor(factor: 1.25)
+                return true
+            case 27, 78:
+                self.canvasView.zoomByStepAtCursor(factor: 1.0 / 1.25)
+                return true
+            default:
+                break
+            }
+            if let ch = event.charactersIgnoringModifiers?.lowercased() {
+                switch ch {
+                case "[":
+                    self.navigateFolder(by: -1)
+                    return true
+                case "]":
+                    self.navigateFolder(by: 1)
+                    return true
+                case "h":
+                    self.canvasView.toggleHDRMode()
+                    return true
+                case "i":
+                    self.toggleEXIFInspector(nil)
+                    return true
+                case "e":
+                    self.openCurrentInCameraRaw(nil)
+                    return true
+                default:
+                    break
+                }
+            }
+            return false
+        }
+    }
+
+    @objc private func toggleEXIFInspector(_ sender: Any?) {
+        if exifInspector.isVisible {
+            exifInspector.hide(animated: true)
+        } else {
+            refreshEXIFInspectorForCurrentPhoto()
+            exifInspector.show(attachedTo: window, animated: true)
+        }
+        updateEXIFButtonTint()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(canvasView)
+    }
+
+    private func refreshEXIFInspectorForCurrentPhoto(peakHDR: Float? = nil) {
+        if let peakHDR {
+            currentPeakHDRForEXIF = peakHDR
+        }
+        guard let url = currentPhotoURL else {
+            exifInspector.update(info: nil)
+            return
+        }
+
+        exifFetchGeneration &+= 1
+        let gen = exifFetchGeneration
+        let effectivePeak = currentPeakHDRForEXIF
+
+        // Remote LAN Bridge photo: read full EXIF from local 2 GB NVMe cache if available,
+        // otherwise show immediate basic info until background RAW arrives.
+        if url.scheme == "rawhdr-bridge" {
+            guard let dto = bridgePhotosByURL[url], let client = activeBridgeClient else { return }
+            if let cachedLocal = client.rawCache.existingCachedFile(serverID: client.config.id, photo: dto) {
+                let rawLoader = self.loader!
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let info = rawLoader.readCaptureInfo(url: cachedLocal, peakHDR: effectivePeak)
+                    let displayInfo = PhotoCaptureInfo(
+                        fileName: dto.name,
+                        fileMetaSummary: info.fileMetaSummary,
+                        cameraModel: info.cameraModel,
+                        lensModel: info.lensModel,
+                        isLikelyManualLens: info.isLikelyManualLens,
+                        exposurePills: info.exposurePills,
+                        rows: info.rows
+                    )
+                    Task { @MainActor in
+                        guard let self = self, self.exifFetchGeneration == gen else { return }
+                        self.exifInspector.update(info: displayInfo)
+                    }
+                }
+            } else {
+                let basic = RAWImageLoader.makeBasicCaptureInfo(
+                    fileName: dto.name,
+                    ext: dto.ext,
+                    sizeBytes: dto.sizeBytes,
+                    width: 0,
+                    height: 0,
+                    peakHDR: effectivePeak,
+                    statusNote: "原片缓存后自动补全"
+                )
+                exifInspector.update(info: basic)
+            }
+            return
+        }
+
+        let rawLoader = self.loader!
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let info = rawLoader.readCaptureInfo(url: url, peakHDR: effectivePeak)
+            Task { @MainActor in
+                guard let self = self, self.exifFetchGeneration == gen else { return }
+                self.exifInspector.update(info: info)
+            }
         }
     }
 
@@ -1742,6 +1911,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openPhotoAtCurrentIndex(syncDrawerList: Bool) {
         guard let url = currentPhotoURL else { return }
+        currentPeakHDRForEXIF = nil
+        if exifInspector.isVisible {
+            refreshEXIFInspectorForCurrentPhoto()
+        }
 
         // Remote Rust LAN Bridge path:
         // 1) Local 2 GB NVMe LRU cache HIT -> instant 0ms Apple CIRAWFilter 1600-nit HDR!
@@ -1817,6 +1990,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                         guard self.currentPhotoURL == url else { return }
                                         if case .success(let hdrPhoto) = decodeRes {
                                             self.canvasView.displayLoadedPhoto(hdrPhoto, preserveCameraIfSameURL: true)
+                                            if self.exifInspector.isVisible {
+                                                self.refreshEXIFInspectorForCurrentPhoto(peakHDR: hdrPhoto.peakLinearLuminance)
+                                            }
                                         }
                                     }
                                 }
@@ -1860,6 +2036,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     switch result {
                     case .success(let fullPhoto):
                         self.canvasView.displayLoadedPhoto(fullPhoto, preserveCameraIfSameURL: true)
+                        if self.exifInspector.isVisible {
+                            self.refreshEXIFInspectorForCurrentPhoto(peakHDR: fullPhoto.peakLinearLuminance)
+                        }
                         if let nextURL = self.neighborPrefetchURL() {
                             self.loader.prefetchFullPixel(url: nextURL, keepingWith: url)
                         }
@@ -2031,6 +2210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "显示")
         viewMenu.addItem(withTitle: "显示 / 隐藏 SD 卡与目录面板", action: #selector(toggleBrowserDrawer(_:)), keyEquivalent: "b")
+        viewMenu.addItem(withTitle: "显示 / 隐藏 EXIF 拍摄信息", action: #selector(toggleEXIFInspector(_:)), keyEquivalent: "i")
         viewMenu.addItem(withTitle: "上一个拍摄目录", action: #selector(prevFolderMenuAction(_:)), keyEquivalent: "[")
         viewMenu.addItem(withTitle: "下一个拍摄目录", action: #selector(nextFolderMenuAction(_:)), keyEquivalent: "]")
         viewMenu.addItem(.separator())

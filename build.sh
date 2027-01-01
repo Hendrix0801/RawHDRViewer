@@ -36,7 +36,7 @@ cat > "$CONTENTS/Info.plist" << 'PLIST'
     <key>CFBundleVersion</key>
     <string>10</string>
     <key>NSHumanReadableCopyright</key>
-    <string>Co-crafted by Hendrix &amp; Gemini Neon</string>
+    <string>Co-crafted by Hendrix, Gemini Neon &amp; Grok</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -80,6 +80,7 @@ swiftc -O \
     "$PROJECT_DIR/Sources/RemoteBridgeClient.swift" \
     "$PROJECT_DIR/Sources/SDCardManager.swift" \
     "$PROJECT_DIR/Sources/BrowserDrawerPanel.swift" \
+    "$PROJECT_DIR/Sources/EXIFInspectorPanel.swift" \
     "$PROJECT_DIR/Sources/InteractiveMetalCanvasView.swift" \
     "$PROJECT_DIR/Sources/MainApp.swift" \
     -framework AppKit \

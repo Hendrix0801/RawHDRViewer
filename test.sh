@@ -20,6 +20,7 @@ swiftc -Onone \
     "$PROJECT_DIR/Sources/RemoteBridgeClient.swift" \
     "$PROJECT_DIR/Sources/SDCardManager.swift" \
     "$PROJECT_DIR/Sources/BrowserDrawerPanel.swift" \
+    "$PROJECT_DIR/Sources/EXIFInspectorPanel.swift" \
     "$PROJECT_DIR/Sources/InteractiveMetalCanvasView.swift" \
     "$PROJECT_DIR/Tests/RawHDRViewerTests.swift" \
     -framework AppKit \

@@ -170,6 +170,7 @@ final class InteractiveMetalCanvasView: NSView {
     var onNavigateDelta: ((Int) -> Void)?
     var onNavigateFolderDelta: ((Int) -> Void)?
     var onToggleBrowser: (() -> Void)?
+    var onToggleEXIF: (() -> Void)?
     var onOpenInCameraRaw: (() -> Void)?
     var onNeedsFullPixel: (() -> Void)?
     var onReleaseFullPixel: (() -> Void)?
@@ -918,6 +919,8 @@ final class InteractiveMetalCanvasView: NSView {
             onNavigateFolderDelta?(1)
         case "h":
             toggleHDRMode()
+        case "i":
+            onToggleEXIF?()
         case "e":
             onOpenInCameraRaw?()
         case "0":

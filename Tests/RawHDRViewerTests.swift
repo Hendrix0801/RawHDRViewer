@@ -572,7 +572,81 @@ struct RawHDRViewerTestRunner {
             try? FileManager.default.removeItem(at: saved2)
         }
 
-        // 12. App Bundle & Bundled Font Integrity
+        // 12. EXIF Metadata Parser (Autofocus Lens vs Manual Lens) & Right-Side EXIFInspectorController
+        run("RAWImageLoader.readCaptureInfo parses AF lens EXIF & cleanly handles manual lens placeholders") {
+            guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+                throw TestFailure(message: "No Metal device/queue", file: #file, line: #line)
+            }
+            let dir = try makeTempDir("exif_parser")
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let loader = RAWImageLoader(device: device, commandQueue: queue)
+
+            func writeJPEGWithEXIF(url: URL, tiff: [CFString: Any], exif: [CFString: Any]) throws {
+                let cs = CGColorSpaceCreateDeviceRGB()
+                let ctx = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                let cg = ctx.makeImage()!
+                let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+                let props: [CFString: Any] = [
+                    kCGImagePropertyTIFFDictionary: tiff,
+                    kCGImagePropertyExifDictionary: exif
+                ]
+                CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+                guard CGImageDestinationFinalize(dest) else {
+                    throw TestFailure(message: "Failed to write EXIF JPEG", file: #file, line: #line)
+                }
+            }
+
+            // Case A: Modern Autofocus Lens
+            let afURL = dir.appendingPathComponent("af_shot.jpg")
+            try writeJPEGWithEXIF(
+                url: afURL,
+                tiff: [kCGImagePropertyTIFFMake: "SONY", kCGImagePropertyTIFFModel: "ILCE-7M4"],
+                exif: [
+                    kCGImagePropertyExifLensModel: "FE 50mm F1.8",
+                    kCGImagePropertyExifFocalLength: 50.0,
+                    kCGImagePropertyExifFNumber: 1.8,
+                    kCGImagePropertyExifExposureTime: 0.002,
+                    kCGImagePropertyExifISOSpeedRatings: [400],
+                    kCGImagePropertyExifExposureBiasValue: 0.3
+                ]
+            )
+            let afInfo = loader.readCaptureInfo(url: afURL, peakHDR: 4.9)
+            try expectEqual(afInfo.cameraModel, "SONY ILCE-7M4")
+            try expectEqual(afInfo.lensModel, "FE 50mm F1.8")
+            try expectEqual(afInfo.isLikelyManualLens, false)
+            try expectEqual(afInfo.exposurePills.count, 4, "AF lens should populate 4 exposure pills (focal/aperture/shutter/ISO)")
+            try expect(afInfo.rows.contains(where: { $0.label == "快门" && $0.value == "1/500 s" }))
+            try expect(afInfo.rows.contains(where: { $0.label == "光圈" && $0.value == "f/1.8" }))
+
+            // Case B: Vintage Manual Lens (no electronic contacts -> Sony writes "----" and 0s)
+            let mfURL = dir.appendingPathComponent("manual_shot.jpg")
+            try writeJPEGWithEXIF(
+                url: mfURL,
+                tiff: [kCGImagePropertyTIFFMake: "SONY", kCGImagePropertyTIFFModel: "ILCE-7M2"],
+                exif: [
+                    kCGImagePropertyExifLensModel: "----",
+                    kCGImagePropertyExifFocalLength: 0.0,
+                    kCGImagePropertyExifFNumber: 0.0,
+                    kCGImagePropertyExifExposureTime: 0.004,
+                    kCGImagePropertyExifISOSpeedRatings: [100]
+                ]
+            )
+            let mfInfo = loader.readCaptureInfo(url: mfURL, peakHDR: 1.0)
+            try expectEqual(mfInfo.cameraModel, "SONY ILCE-7M2")
+            try expectEqual(mfInfo.lensModel, nil, "Manual lens placeholder '----' must be filtered out")
+            try expectEqual(mfInfo.isLikelyManualLens, true, "Should flag manual lens gracefully")
+            try expectEqual(mfInfo.exposurePills.count, 2, "Manual lens should only show shutter + ISO pills (no 0mm / f/0)")
+
+            // Verify right-side EXIFInspectorController updates cleanly for AF, Manual, and empty states
+            let inspector = EXIFInspectorController()
+            inspector.update(info: afInfo)
+            inspector.update(info: mfInfo)
+            inspector.update(info: nil)
+            try expectEqual(inspector.isVisible, false)
+        }
+
+        // 13. App Bundle & Bundled Font Integrity
         run("RawHDRViewer.app bundle contains executable, AppIcon.icns, and valid GoogleSans-Medium.ttf") {
             let projectDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             let appBundle = projectDir.appendingPathComponent("RawHDRViewer.app")

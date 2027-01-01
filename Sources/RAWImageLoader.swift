@@ -19,12 +19,18 @@ struct LoadedPhoto: @unchecked Sendable {
     let decodeMilliseconds: Double
 }
 
-struct PhotoCaptureInfoRow {
+struct PhotoCaptureInfoRow: Equatable, Sendable {
     let label: String
     let value: String
 }
 
-struct PhotoCaptureInfo {
+struct PhotoCaptureInfo: Equatable, Sendable {
+    let fileName: String
+    let fileMetaSummary: String
+    let cameraModel: String?
+    let lensModel: String?
+    let isLikelyManualLens: Bool
+    let exposurePills: [PhotoCaptureInfoRow] // e.g. 焦距 / 光圈 / 快门 / ISO (only non-empty items!)
     let rows: [PhotoCaptureInfoRow]
 }
 
@@ -861,10 +867,22 @@ final class RAWImageLoader: @unchecked Sendable {
         return (texture, targetW, targetH, peakLum)
     }
 
-    func readCaptureInfo(url: URL) -> PhotoCaptureInfo {
+    func readCaptureInfo(url: URL, peakHDR: Float? = nil) -> PhotoCaptureInfo {
+        let fileName = url.lastPathComponent
+        let extUpper = url.pathExtension.uppercased()
+        let sizeBytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { UInt64(max(0, $0)) }
+
         guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
-            return PhotoCaptureInfo(rows: [])
+            return Self.makeBasicCaptureInfo(
+                fileName: fileName,
+                ext: extUpper,
+                sizeBytes: sizeBytes,
+                width: 0,
+                height: 0,
+                peakHDR: peakHDR,
+                statusNote: nil
+            )
         }
 
         let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
@@ -872,43 +890,93 @@ final class RAWImageLoader: @unchecked Sendable {
         let exifAux = props[kCGImagePropertyExifAuxDictionary] as? [CFString: Any]
 
         var rows: [PhotoCaptureInfoRow] = []
+        var pills: [PhotoCaptureInfoRow] = []
 
+        // 1) Camera Body
         let make = cleanedText(tiff?[kCGImagePropertyTIFFMake] as? String)
         let model = cleanedText(tiff?[kCGImagePropertyTIFFModel] as? String)
+        let cameraFull: String?
         if let model {
             if let make, !model.localizedCaseInsensitiveContains(make) {
-                rows.append(PhotoCaptureInfoRow(label: "机身", value: "\(make) \(model)"))
+                cameraFull = "\(make) \(model)"
             } else {
-                rows.append(PhotoCaptureInfoRow(label: "机身", value: model))
+                cameraFull = model
             }
-        } else if let make {
-            rows.append(PhotoCaptureInfoRow(label: "机身", value: make))
+        } else {
+            cameraFull = make
+        }
+        if let cameraFull {
+            rows.append(PhotoCaptureInfoRow(label: "机身", value: cameraFull))
         }
 
+        // 2) Lens (filters out manual-lens placeholders like "----" / "0mm F0.0")
         let lensModel = cleanedLensText(exif?[kCGImagePropertyExifLensModel] as? String)
             ?? cleanedLensText(exifAux?[kCGImagePropertyExifAuxLensModel] as? String)
         if let lensModel {
             rows.append(PhotoCaptureInfoRow(label: "镜头", value: lensModel))
         }
 
-        if let aperture = positiveNumber(exif?[kCGImagePropertyExifFNumber]) {
-            rows.append(PhotoCaptureInfoRow(label: "光圈", value: formatAperture(aperture)))
+        // 3) Exposure Triangle + Focal Length
+        let focalLength = positiveNumber(exif?[kCGImagePropertyExifFocalLength])
+        let focal35 = positiveNumber(exif?[kCGImagePropertyExifFocalLenIn35mmFilm])
+        let aperture = positiveNumber(exif?[kCGImagePropertyExifFNumber])
+        let exposureTime = positiveNumber(exif?[kCGImagePropertyExifExposureTime])
+        let iso = firstISO(exif?[kCGImagePropertyExifISOSpeedRatings])
+
+        if let focalLength {
+            let formatted = formatFocalLength(focalLength)
+            pills.append(PhotoCaptureInfoRow(label: "焦距", value: formatted))
+            if let focal35, abs(focal35 - focalLength) >= 1.0 {
+                rows.append(PhotoCaptureInfoRow(label: "焦距", value: "\(formatted)（等效 \(formatFocalLength(focal35))）"))
+            } else {
+                rows.append(PhotoCaptureInfoRow(label: "焦距", value: formatted))
+            }
+        } else if let focal35 {
+            let formatted = formatFocalLength(focal35)
+            pills.append(PhotoCaptureInfoRow(label: "等效", value: formatted))
+            rows.append(PhotoCaptureInfoRow(label: "等效焦距", value: formatted))
         }
 
-        if let exposureTime = positiveNumber(exif?[kCGImagePropertyExifExposureTime]) {
-            rows.append(PhotoCaptureInfoRow(label: "快门", value: formatShutterSpeed(exposureTime)))
+        if let aperture {
+            let formatted = formatAperture(aperture)
+            pills.append(PhotoCaptureInfoRow(label: "光圈", value: formatted))
+            rows.append(PhotoCaptureInfoRow(label: "光圈", value: formatted))
         }
 
-        if let iso = firstISO(exif?[kCGImagePropertyExifISOSpeedRatings]) {
-            rows.append(PhotoCaptureInfoRow(label: "ISO", value: "\(iso)"))
+        if let exposureTime {
+            let formatted = formatShutterSpeed(exposureTime)
+            pills.append(PhotoCaptureInfoRow(label: "快门", value: formatted))
+            rows.append(PhotoCaptureInfoRow(label: "快门", value: formatted))
         }
 
-        if let focalLength = positiveNumber(exif?[kCGImagePropertyExifFocalLength]) {
-            rows.append(PhotoCaptureInfoRow(label: "焦距", value: formatFocalLength(focalLength)))
+        if let iso {
+            pills.append(PhotoCaptureInfoRow(label: "ISO", value: "\(iso)"))
+            rows.append(PhotoCaptureInfoRow(label: "ISO", value: "ISO \(iso)"))
         }
 
-        if let exposureBias = numberValue(exif?[kCGImagePropertyExifExposureBiasValue]), abs(exposureBias) >= 0.05 {
-            rows.append(PhotoCaptureInfoRow(label: "曝光补偿", value: formatExposureBias(exposureBias)))
+        // Manual-lens detection: camera body present, but no electronic lens / focal / aperture info
+        let isLikelyManualLens = (cameraFull != nil && lensModel == nil && aperture == nil && focalLength == nil)
+
+        if let exposureBias = numberValue(exif?[kCGImagePropertyExifExposureBiasValue]) {
+            if abs(exposureBias) >= 0.05 {
+                rows.append(PhotoCaptureInfoRow(label: "曝光补偿", value: formatExposureBias(exposureBias)))
+            } else {
+                rows.append(PhotoCaptureInfoRow(label: "曝光补偿", value: "0.0 EV"))
+            }
+        }
+
+        if let prog = intValue(exif?[kCGImagePropertyExifExposureProgram]),
+           let progName = formatExposureProgram(prog) {
+            rows.append(PhotoCaptureInfoRow(label: "拍摄模式", value: progName))
+        }
+
+        if let meter = intValue(exif?[kCGImagePropertyExifMeteringMode]),
+           let meterName = formatMeteringMode(meter) {
+            rows.append(PhotoCaptureInfoRow(label: "测光模式", value: meterName))
+        }
+
+        if let wb = intValue(exif?[kCGImagePropertyExifWhiteBalance]) {
+            rows.append(PhotoCaptureInfoRow(label: "白平衡", value: wb == 0 ? "自动白平衡" : "手动白平衡"))
         }
 
         if let capturedAt = cleanedText(exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
@@ -917,11 +985,112 @@ final class RAWImageLoader: @unchecked Sendable {
         }
 
         let metadata = readMetadata(url: url)
+        var summaryParts: [String] = []
+        if !extUpper.isEmpty { summaryParts.append(extUpper) }
+        if let sizeBytes, sizeBytes > 0 {
+            let sizeText = formatFileSize(sizeBytes)
+            summaryParts.append(sizeText)
+            rows.append(PhotoCaptureInfoRow(label: "文件大小", value: sizeText))
+        }
         if metadata.width > 0 && metadata.height > 0 {
-            rows.append(PhotoCaptureInfoRow(label: "尺寸", value: "\(metadata.width)×\(metadata.height)"))
+            let mp = Double(metadata.width * metadata.height) / 1_000_000.0
+            summaryParts.append(String(format: "%.1f MP", mp))
+            rows.append(PhotoCaptureInfoRow(label: "分辨率", value: "\(metadata.width) × \(metadata.height)"))
+        }
+        if let peakHDR, peakHDR > 1.08 {
+            let ev = log2(peakHDR)
+            rows.append(PhotoCaptureInfoRow(label: "高光动态", value: String(format: "HDR +%.1f EV", ev)))
         }
 
-        return PhotoCaptureInfo(rows: rows)
+        return PhotoCaptureInfo(
+            fileName: fileName,
+            fileMetaSummary: summaryParts.joined(separator: " · "),
+            cameraModel: cameraFull,
+            lensModel: lensModel,
+            isLikelyManualLens: isLikelyManualLens,
+            exposurePills: pills,
+            rows: rows
+        )
+    }
+
+    static func makeBasicCaptureInfo(
+        fileName: String,
+        ext: String,
+        sizeBytes: UInt64?,
+        width: Int,
+        height: Int,
+        peakHDR: Float?,
+        statusNote: String?
+    ) -> PhotoCaptureInfo {
+        var rows: [PhotoCaptureInfoRow] = []
+        var summaryParts: [String] = []
+        if !ext.isEmpty { summaryParts.append(ext.uppercased()) }
+        if let sizeBytes, sizeBytes > 0 {
+            let mb = Double(sizeBytes) / (1024.0 * 1024.0)
+            let txt = mb >= 1.0 ? String(format: "%.1f MB", mb) : "\(max(1, sizeBytes / 1024)) KB"
+            summaryParts.append(txt)
+            rows.append(PhotoCaptureInfoRow(label: "文件大小", value: txt))
+        }
+        if width > 0 && height > 0 {
+            let mp = Double(width * height) / 1_000_000.0
+            summaryParts.append(String(format: "%.1f MP", mp))
+            rows.append(PhotoCaptureInfoRow(label: "分辨率", value: "\(width) × \(height)"))
+        }
+        if let peakHDR, peakHDR > 1.08 {
+            rows.append(PhotoCaptureInfoRow(label: "高光动态", value: String(format: "HDR +%.1f EV", log2(peakHDR))))
+        }
+        if let statusNote {
+            rows.append(PhotoCaptureInfoRow(label: "EXIF", value: statusNote))
+        }
+        return PhotoCaptureInfo(
+            fileName: fileName,
+            fileMetaSummary: summaryParts.joined(separator: " · "),
+            cameraModel: nil,
+            lensModel: nil,
+            isLikelyManualLens: false,
+            exposurePills: [],
+            rows: rows
+        )
+    }
+
+    private func intValue(_ raw: Any?) -> Int? {
+        if let n = raw as? NSNumber { return n.intValue }
+        if let i = raw as? Int { return i }
+        return nil
+    }
+
+    private func formatFileSize(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        if mb >= 1.0 {
+            return String(format: "%.1f MB", mb)
+        }
+        return "\(max(1, bytes / 1024)) KB"
+    }
+
+    private func formatExposureProgram(_ value: Int) -> String? {
+        switch value {
+        case 1: return "手动 (M)"
+        case 2: return "程序自动 (P)"
+        case 3: return "光圈优先 (A)"
+        case 4: return "快门优先 (S)"
+        case 5: return "创意模式"
+        case 6: return "运动模式"
+        case 7: return "人像模式"
+        case 8: return "风景模式"
+        default: return nil
+        }
+    }
+
+    private func formatMeteringMode(_ value: Int) -> String? {
+        switch value {
+        case 1: return "平均测光"
+        case 2: return "中央重点测光"
+        case 3: return "点测光"
+        case 4: return "多点测光"
+        case 5: return "多重测光"
+        case 6: return "局部测光"
+        default: return nil
+        }
     }
 
     private func cleanedText(_ raw: String?) -> String? {
@@ -976,12 +1145,12 @@ final class RAWImageLoader: @unchecked Sendable {
     private func formatShutterSpeed(_ seconds: Double) -> String {
         if seconds >= 1 {
             if abs(seconds - seconds.rounded()) < 0.05 {
-                return String(format: "%.0f 秒", seconds)
+                return String(format: "%.0f s", seconds)
             }
-            return String(format: "%.1f 秒", seconds)
+            return String(format: "%.1f s", seconds)
         }
         let denominator = max(1, Int((1.0 / seconds).rounded()))
-        return "1/\(denominator) 秒"
+        return "1/\(denominator) s"
     }
 
     private func formatFocalLength(_ value: Double) -> String {

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <sub>Co-crafted by Hendrix &amp; Gemini Neon</sub>
+  <sub>Co-crafted by Hendrix, Gemini Neon &amp; Grok</sub>
 </p>
 
 ---
@@ -50,7 +50,8 @@ macOS 自带的「预览（Preview）」在看相机 RAW（如 Sony `.ARW`、Nik
 | :--- | :--- |
 | `←` / `→` | 上一张 / 下一张照片 |
 | `[` / `]` 或 `⌘↑` / `⌘↓` | 上一个 / 下一个拍摄目录 |
-| `Tab` / `⌘B` | 显示 / 隐藏液态玻璃目录侧边栏 |
+| `Tab` / `⌘B` | 显示 / 隐藏左侧液态玻璃目录侧边栏 |
+| `I` / `⌘I` | 显示 / 隐藏右侧液态玻璃 EXIF 拍摄信息面板 |
 | `H` | 切换 HDR / SDR 高光对比 |
 | `E` / `⌘E` | 在 Adobe Photoshop (Camera Raw) 中打开 |
 | `0` / `1` / 双击画面 | 适应窗口 / 100% 原始像素 (1:1) |
@@ -121,7 +122,8 @@ RawHDRViewer/
 │   ├── RAWImageLoader.swift            # CIRAWFilter + ImageIO HDR 解码、显示/全像素两级缓存
 │   ├── Shaders.swift                   # Metal 片元着色器、25 采样防重影顶部渐进玻璃模糊
 │   ├── SDCardManager.swift             # 外接介质自动检测、通用任意层级 RAW 目录反推算法
-│   ├── BrowserDrawerPanel.swift        # 独立液态玻璃侧边栏、固定列表/网格视图
+│   ├── BrowserDrawerPanel.swift        # 左侧独立液态玻璃侧边栏、固定列表/网格视图
+│   ├── EXIFInspectorPanel.swift        # 右侧独立液态玻璃 EXIF 拍摄信息面板（兼容自动/手动镜头）
 │   └── RemoteBridgeClient.swift        # Rust 局域网桥客户端 + 2 GB 本地 NVMe LRU 缓存
 ├── BridgeServer/                       # 跨平台 Rust 高速 LAN 服务端 (tokio + axum)
 │   ├── src/main.rs                     # HTTP API、Bearer Token 鉴权、Range 原片流式传输
