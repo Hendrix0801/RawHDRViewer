@@ -34,6 +34,22 @@ private final class FloatingGlassActionButton: NSButton {
     }
 
     func setContent(text: String, symbolName: String? = nil, color: NSColor) {
+        // Pure icon-only circular button: use NSButton's native .imageOnly layout so the SF Symbol
+        // sits at the exact geometric (width/2, height/2) center (no text baseline/descender offset!).
+        if text.isEmpty, let sym = symbolName,
+           let img = NSImage(systemSymbolName: sym, accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+            let configured = img.withSymbolConfiguration(cfg) ?? img
+            self.title = ""
+            self.attributedTitle = NSAttributedString()
+            self.imagePosition = .imageOnly
+            self.imageScaling = .scaleNone
+            self.image = tintedSymbolImage(configured, color: color)
+            return
+        }
+
+        self.image = nil
+        self.imagePosition = .noImage
         let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         let attr = NSMutableAttributedString()
         if let sym = symbolName,
@@ -46,16 +62,12 @@ private final class FloatingGlassActionButton: NSButton {
             let yOffset = round((font.capHeight - tinted.size.height) * 0.5)
             attachment.bounds = CGRect(x: 0, y: yOffset, width: tinted.size.width, height: tinted.size.height)
             attr.append(NSAttributedString(attachment: attachment))
-            if !text.isEmpty {
-                attr.append(NSAttributedString(string: " "))
-            }
+            attr.append(NSAttributedString(string: " "))
         }
-        if !text.isEmpty {
-            attr.append(NSAttributedString(string: text, attributes: [
-                .font: font,
-                .foregroundColor: color
-            ]))
-        }
+        attr.append(NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: color
+        ]))
         self.attributedTitle = attr
     }
 
@@ -829,20 +841,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tint: NSColor(calibratedRed: 0.14, green: 0.72, blue: 0.38, alpha: 0.16)
         )
 
+        let hasPhotoshop = (findPhotoshopAppURL() != nil)
         cameraRawButton = FloatingGlassActionButton()
         cameraRawButton.target = self
         cameraRawButton.action = #selector(openCurrentInCameraRaw(_:))
-        cameraRawButton.toolTip = "在 Photoshop Camera Raw 中直接打开编辑 (E / ⌘E)"
-        cameraRawButton.setContent(
-            text: "Camera Raw",
-            symbolName: "slider.horizontal.3",
-            color: NSColor(calibratedRed: 0.56, green: 0.86, blue: 1.0, alpha: 1.0)
-        )
+        if hasPhotoshop {
+            cameraRawButton.toolTip = "在 Photoshop Camera Raw 中直接打开编辑 (E / ⌘E)"
+            cameraRawButton.setContent(
+                text: "Camera Raw",
+                symbolName: "arrow.up.forward.app",
+                color: NSColor(calibratedRed: 0.56, green: 0.86, blue: 1.0, alpha: 1.0)
+            )
+        } else {
+            // Greyed-out visual state when Adobe Photoshop is not installed; clicking still explains gently
+            cameraRawButton.toolTip = "未检测到 Adobe Photoshop（安装后可一键跳转 Camera Raw）"
+            cameraRawButton.setContent(
+                text: "Camera Raw",
+                symbolName: "arrow.up.forward.app",
+                color: NSColor(white: 0.72, alpha: 0.45)
+            )
+        }
         let cameraRawGlass = wrapInLiquidGlassCapsule(
             cameraRawButton,
-            width: 108,
+            width: 110,
             height: 28,
-            tint: NSColor(calibratedRed: 0.12, green: 0.52, blue: 0.96, alpha: 0.16)
+            tint: hasPhotoshop ? NSColor(calibratedRed: 0.12, green: 0.52, blue: 0.96, alpha: 0.16) : nil
         )
 
         exifToggleButton = FloatingGlassActionButton()
