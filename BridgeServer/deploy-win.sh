@@ -2,11 +2,12 @@
 set -euo pipefail
 
 # One-click deploy script for RawHDRBridge (Windows Rust LAN Companion Server)
-# Usage: ./BridgeServer/deploy-win.sh [ssh-host] [lan-ip] [photo-root] [port]
+# Usage: ./BridgeServer/deploy-win.sh <ssh-host> <lan-ip> [photo-root] [port]
+# Example: ./BridgeServer/deploy-win.sh win 192.168.1.100 'C:\Users\YourName\Pictures' 19470
 
-SSH_HOST="${1:-win}"
-LAN_IP="${2:-192.168.1.22}"
-PHOTO_ROOT="${3:-C:\\Users\\Hendrix\\Pictures}"
+SSH_HOST="${1:?Usage: $0 <ssh-host> <lan-ip> [photo-root] [port]}"
+LAN_IP="${2:?Usage: $0 <ssh-host> <lan-ip> [photo-root] [port]}"
+PHOTO_ROOT="${3:-}"
 PORT="${4:-19470}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -21,7 +22,7 @@ echo "\n2) Checking SSH connectivity to $SSH_HOST ($LAN_IP)..."
 ssh -o ConnectTimeout=5 "$SSH_HOST" "echo Connected to %COMPUTERNAME%"
 
 echo "\n3) Uploading raw-hdr-bridge.exe to Windows..."
-PREP_PS=$(python3 -c 'import base64; s="New-Item -ItemType Directory -Force -Path \"C:\\Users\\Hendrix\\RawHDRBridge\" | Out-Null; Stop-Process -Name raw-hdr-bridge -Force -ErrorAction SilentlyContinue; exit 0"; print(base64.b64encode(s.encode("utf-16le")).decode())')
+PREP_PS=$(python3 -c 'import base64; s="$dir = Join-Path $env:USERPROFILE \"RawHDRBridge\"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; Stop-Process -Name raw-hdr-bridge -Force -ErrorAction SilentlyContinue; exit 0"; print(base64.b64encode(s.encode("utf-16le")).decode())')
 ssh "$SSH_HOST" "powershell -NoProfile -EncodedCommand $PREP_PS"
 scp "$EXE_PATH" "${SSH_HOST}:RawHDRBridge/raw-hdr-bridge.exe"
 
@@ -29,11 +30,13 @@ echo "\n4) Registering Windows startup Scheduled Task & starting service (port $
 START_PS=$(python3 - "$PHOTO_ROOT" "$PORT" << 'PY'
 import base64, sys
 photo_root, port = sys.argv[1], sys.argv[2]
+root_expr = f'"{photo_root}"' if photo_root else '(Join-Path $env:USERPROFILE "Pictures")'
 script = f'''
 $taskName = "RawHDRBridge"
-$exe = "C:\\Users\\Hendrix\\RawHDRBridge\\raw-hdr-bridge.exe"
-$dir = "C:\\Users\\Hendrix\\RawHDRBridge"
-$args = '--bind 0.0.0.0:{port} --root "{photo_root}"'
+$dir = Join-Path $env:USERPROFILE "RawHDRBridge"
+$exe = Join-Path $dir "raw-hdr-bridge.exe"
+$root = {root_expr}
+$args = "--bind 0.0.0.0:{port} --root `"$root`""
 try {{
   if (-not (Get-NetFirewallRule -DisplayName "RawHDRBridge" -ErrorAction SilentlyContinue)) {{
     New-NetFirewallRule -DisplayName "RawHDRBridge" -Direction Inbound -Protocol TCP -LocalPort {port} -Profile Private -Action Allow -ErrorAction Stop | Out-Null
@@ -50,7 +53,7 @@ $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -Ru
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($triggerBoot, $triggerLogon) -Settings $settings -Principal $principal -Description "RawHDRViewer high-speed LAN RAW bridge server" | Out-Null
 Start-ScheduledTask -TaskName $taskName
 Start-Sleep -Seconds 2
-Get-Content "C:\\Users\\Hendrix\\RawHDRBridge\\bridge-config.json"
+Get-Content (Join-Path $dir "bridge-config.json")
 '''
 print(base64.b64encode(script.encode("utf-16le")).decode())
 PY
@@ -72,7 +75,7 @@ os.makedirs(mac_dir, exist_ok=True)
 out_path = os.path.join(mac_dir, 'bridges.json')
 entry = {
     'id': 'win-lan-primary',
-    'name': cfg.get('hostName', 'Windows'),
+    'name': cfg.get('hostName', 'LAN-Bridge'),
     'baseURL': f'http://{lan_ip}:{port}',
     'token': cfg['token'],
 }

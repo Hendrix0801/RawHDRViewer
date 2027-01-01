@@ -1534,12 +1534,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 96))
 
         let nameField = NSTextField(frame: NSRect(x: 78, y: 66, width: 256, height: 24))
-        nameField.placeholderString = "例如：Hendrix-Win"
-        nameField.stringValue = existing?.name ?? "Hendrix-Win"
+        nameField.placeholderString = "例如：My-Photo-Server"
+        nameField.stringValue = existing?.name ?? "My-Photo-Server"
 
         let urlField = NSTextField(frame: NSRect(x: 78, y: 34, width: 256, height: 24))
-        urlField.placeholderString = "http://192.168.1.22:19470"
-        urlField.stringValue = existing?.baseURL ?? "http://192.168.1.22:19470"
+        urlField.placeholderString = "http://192.168.1.100:19470"
+        urlField.stringValue = existing?.baseURL ?? "http://192.168.1.100:19470"
 
         let tokenField = NSTextField(frame: NSRect(x: 78, y: 2, width: 256, height: 24))
         tokenField.placeholderString = "bridge-config.json 中的 token"
