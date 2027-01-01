@@ -51,8 +51,8 @@ final class EXIFInspectorController: NSObject {
         p.appearance = NSAppearance(named: .darkAqua)
         p.isOpaque = false
         p.backgroundColor = .clear
-        // Match BrowserDrawerPanel's exact WindowServer specular rim reflection & glass depth
-        p.hasShadow = true
+        // Match BrowserDrawerPanel: disable legacy NSWindow shadow so no dark 1px border wraps the glass
+        p.hasShadow = false
         p.level = .normal
         p.hidesOnDeactivate = true
         p.collectionBehavior = [.fullScreenAuxiliary]
@@ -266,13 +266,12 @@ final class EXIFInspectorController: NSObject {
         headerRow.spacing = 6
         headerRow.translatesAutoresizingMaskIntoConstraints = false
 
-        // 2) Hero Card (Filename + Meta + Body + Lens) — light airy inner layer matching left drawer
+        // 2) Hero Card (Filename + Meta + Body + Lens) — concentric Apple squircle matching left drawer
         let card = NSView()
         card.wantsLayer = true
-        card.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.12).cgColor
-        card.layer?.cornerRadius = 12
-        card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+        card.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.14).cgColor
+        card.layer?.cornerRadius = 14
+        card.layer?.cornerCurve = .continuous
         card.translatesAutoresizingMaskIntoConstraints = false
         self.heroCard = card
 
@@ -334,10 +333,9 @@ final class EXIFInspectorController: NSObject {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 12
-        scroll.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.12).cgColor
-        scroll.layer?.borderWidth = 0.5
-        scroll.layer?.borderColor = NSColor(white: 1.0, alpha: 0.10).cgColor
+        scroll.layer?.cornerRadius = 14
+        scroll.layer?.cornerCurve = .continuous
+        scroll.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.14).cgColor
         scroll.documentView = docView
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -383,9 +381,11 @@ final class EXIFInspectorController: NSObject {
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: content.bounds)
-            glass.style = .clear
-            glass.cornerRadius = 18
-            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.44)
+            glass.style = .regular
+            glass.cornerRadius = 24
+            glass.wantsLayer = true
+            glass.layer?.cornerCurve = .continuous
+            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.36)
             glass.contentView = content
             panel.contentView = glass
         } else {
@@ -394,7 +394,8 @@ final class EXIFInspectorController: NSObject {
             vfx.blendingMode = .behindWindow
             vfx.state = .active
             vfx.wantsLayer = true
-            vfx.layer?.cornerRadius = 18
+            vfx.layer?.cornerRadius = 24
+            vfx.layer?.cornerCurve = .continuous
             vfx.layer?.masksToBounds = true
             content.autoresizingMask = [.width, .height]
             vfx.addSubview(content)
@@ -405,10 +406,9 @@ final class EXIFInspectorController: NSObject {
     private func makeExposurePillView(label: String, value: String) -> NSView {
         let box = NSView()
         box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.12).cgColor
-        box.layer?.cornerRadius = 10
-        box.layer?.borderWidth = 0.5
-        box.layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+        box.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.14).cgColor
+        box.layer?.cornerRadius = 11
+        box.layer?.cornerCurve = .continuous
         box.translatesAutoresizingMaskIntoConstraints = false
 
         let valLbl = NSTextField(labelWithString: value)

@@ -181,7 +181,8 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         p.appearance = NSAppearance(named: .darkAqua)
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = true
+        // Disable legacy NSWindow border shadow so no dark 1px outline wraps the Liquid Glass edge
+        p.hasShadow = false
         p.level = .normal
         p.hidesOnDeactivate = true
         p.collectionBehavior = [.fullScreenAuxiliary]
@@ -451,8 +452,9 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         folderScrollView.autohidesScrollers = true
         folderScrollView.drawsBackground = false
         folderScrollView.wantsLayer = true
-        folderScrollView.layer?.cornerRadius = 10
-        folderScrollView.layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.16).cgColor
+        folderScrollView.layer?.cornerRadius = 14
+        folderScrollView.layer?.cornerCurve = .continuous
+        folderScrollView.layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.14).cgColor
         folderScrollView.translatesAutoresizingMaskIntoConstraints = false
 
         // 4) Photo Section Header + User-Locked View Mode Toggle
@@ -498,8 +500,9 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         photoListScrollView.autohidesScrollers = true
         photoListScrollView.drawsBackground = false
         photoListScrollView.wantsLayer = true
-        photoListScrollView.layer?.cornerRadius = 10
-        photoListScrollView.layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.16).cgColor
+        photoListScrollView.layer?.cornerRadius = 14
+        photoListScrollView.layer?.cornerCurve = .continuous
+        photoListScrollView.layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.14).cgColor
         photoListScrollView.translatesAutoresizingMaskIntoConstraints = false
 
         // 5B) Photo Grid View (Fixed Thumbnail Grid Mode)
@@ -524,8 +527,9 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
         photoGridScrollView.autohidesScrollers = true
         photoGridScrollView.drawsBackground = false
         photoGridScrollView.wantsLayer = true
-        photoGridScrollView.layer?.cornerRadius = 10
-        photoGridScrollView.layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.16).cgColor
+        photoGridScrollView.layer?.cornerRadius = 14
+        photoGridScrollView.layer?.cornerCurve = .continuous
+        photoGridScrollView.layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.14).cgColor
         photoGridScrollView.translatesAutoresizingMaskIntoConstraints = false
 
         let photoContainer = NSView()
@@ -573,12 +577,14 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
             photoGridScrollView.bottomAnchor.constraint(equalTo: photoContainer.bottomAnchor)
         ])
 
-        // Native macOS 26/27 Liquid Glass Drawer Surface (richer dark glass for crisp legibility over bright skies!)
+        // Native macOS 26/27 Liquid Glass Drawer Surface (Apple G2 continuous squircle, zero black outer rim)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: content.bounds)
             glass.style = .regular
-            glass.cornerRadius = 18
-            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.44)
+            glass.cornerRadius = 24
+            glass.wantsLayer = true
+            glass.layer?.cornerCurve = .continuous
+            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.36)
             glass.contentView = content
             panel.contentView = glass
         } else {
@@ -587,7 +593,8 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
             vfx.blendingMode = .behindWindow
             vfx.state = .active
             vfx.wantsLayer = true
-            vfx.layer?.cornerRadius = 18
+            vfx.layer?.cornerRadius = 24
+            vfx.layer?.cornerCurve = .continuous
             vfx.layer?.masksToBounds = true
             content.autoresizingMask = [.width, .height]
             vfx.addSubview(content)
