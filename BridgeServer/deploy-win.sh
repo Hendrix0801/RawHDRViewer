@@ -2,8 +2,7 @@
 set -euo pipefail
 
 # One-click deploy script for RawHDRBridge (Windows Rust LAN Companion Server)
-# Usage: ./BridgeServer/deploy-win.sh [ssh-host] [lan-ip] [photo-root]
-# Example: ./BridgeServer/deploy-win.sh win 192.168.1.22 "C:\\Users\\Hendrix\\Pictures"
+# Usage: ./BridgeServer/deploy-win.sh [ssh-host] [lan-ip] [photo-root] [port]
 
 SSH_HOST="${1:-win}"
 LAN_IP="${2:-192.168.1.22}"
@@ -22,24 +21,33 @@ echo "\n2) Checking SSH connectivity to $SSH_HOST ($LAN_IP)..."
 ssh -o ConnectTimeout=5 "$SSH_HOST" "echo Connected to %COMPUTERNAME%"
 
 echo "\n3) Uploading raw-hdr-bridge.exe to Windows..."
-ssh "$SSH_HOST" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\Users\Hendrix\RawHDRBridge' | Out-Null; Stop-Process -Name raw-hdr-bridge -Force -ErrorAction SilentlyContinue\""
-scp "$EXE_PATH" "${SSH_HOST}:C:/Users/Hendrix/RawHDRBridge/raw-hdr-bridge.exe"
+PREP_PS=$(python3 -c 'import base64; s="New-Item -ItemType Directory -Force -Path \"C:\\Users\\Hendrix\\RawHDRBridge\" | Out-Null; Stop-Process -Name raw-hdr-bridge -Force -ErrorAction SilentlyContinue; exit 0"; print(base64.b64encode(s.encode("utf-16le")).decode())')
+ssh "$SSH_HOST" "powershell -NoProfile -EncodedCommand $PREP_PS"
+scp "$EXE_PATH" "${SSH_HOST}:RawHDRBridge/raw-hdr-bridge.exe"
 
 echo "\n4) Starting detached background service on Windows (port $PORT)..."
-ssh "$SSH_HOST" "powershell -NoProfile -Command \"
-  \$exe = 'C:\Users\Hendrix\RawHDRBridge\raw-hdr-bridge.exe';
-  \$dir = 'C:\Users\Hendrix\RawHDRBridge';
-  try {
-    if (-not (Get-NetFirewallRule -DisplayName 'RawHDRBridge' -ErrorAction SilentlyContinue)) {
-      New-NetFirewallRule -DisplayName 'RawHDRBridge' -Direction Inbound -Protocol TCP -LocalPort $PORT -Profile Private -Action Allow -ErrorAction Stop | Out-Null
-    }
-  } catch {
-    Write-Output 'Note: If firewall prompts on Windows, click Allow on Private network.'
-  }
-  Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = \"\\\"\$exe\\\" --bind 0.0.0.0:$PORT --root \\\"$PHOTO_ROOT\\\"\"; CurrentDirectory = \$dir } | Out-Null;
-  Start-Sleep -Seconds 2;
-  Get-Content 'C:\Users\Hendrix\RawHDRBridge\bridge-config.json'
-\"" > /tmp/raw_hdr_bridge_win_cfg.json
+START_PS=$(python3 - "$PHOTO_ROOT" "$PORT" << 'PY'
+import base64, sys
+photo_root, port = sys.argv[1], sys.argv[2]
+script = f'''
+$exe = "C:\\Users\\Hendrix\\RawHDRBridge\\raw-hdr-bridge.exe"
+$dir = "C:\\Users\\Hendrix\\RawHDRBridge"
+try {{
+  if (-not (Get-NetFirewallRule -DisplayName "RawHDRBridge" -ErrorAction SilentlyContinue)) {{
+    New-NetFirewallRule -DisplayName "RawHDRBridge" -Direction Inbound -Protocol TCP -LocalPort {port} -Profile Private -Action Allow -ErrorAction Stop | Out-Null
+  }}
+}} catch {{
+  Write-Output "FIREWALL_NOTE: non-admin"
+}}
+$cmd = "`"$exe`" --bind 0.0.0.0:{port} --root `"{photo_root}`""
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmd; CurrentDirectory = $dir }} | Out-Null
+Start-Sleep -Seconds 2
+Get-Content "C:\\Users\\Hendrix\\RawHDRBridge\\bridge-config.json"
+'''
+print(base64.b64encode(script.encode("utf-16le")).decode())
+PY
+)
+ssh "$SSH_HOST" "powershell -NoProfile -EncodedCommand $START_PS" > /tmp/raw_hdr_bridge_win_cfg.json
 
 echo "\n5) Pairing token automatically into Mac RawHDRViewer..."
 python3 - "$LAN_IP" "$PORT" << 'PY'
@@ -48,6 +56,8 @@ lan_ip, port = sys.argv[1], sys.argv[2]
 with open('/tmp/raw_hdr_bridge_win_cfg.json') as f:
     raw = f.read()
 start = raw.find('{')
+if start < 0:
+    raise SystemExit(f"Failed to read bridge-config.json from Windows:\n{raw}")
 cfg = json.loads(raw[start:])
 mac_dir = os.path.expanduser('~/Library/Application Support/RawHDRViewer')
 os.makedirs(mac_dir, exist_ok=True)
@@ -67,5 +77,5 @@ rm -f /tmp/raw_hdr_bridge_win_cfg.json
 
 echo "\n6) Verifying live HTTP health check from Mac..."
 TOKEN=$(python3 -c "import json, os; print(json.load(open(os.path.expanduser('~/Library/Application Support/RawHDRViewer/bridges.json')))[0]['token'])")
-curl -fsS -H "Authorization: Bearer $TOKEN" "http://${LAN_IP}:${PORT}/api/v1/info"
+curl -fsS --max-time 5 -H "Authorization: Bearer $TOKEN" "http://${LAN_IP}:${PORT}/api/v1/info"
 echo "\n✅ Deployment complete!"
