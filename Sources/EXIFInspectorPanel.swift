@@ -1,11 +1,13 @@
 import AppKit
 import QuartzCore
 
-// MARK: - Key-Forwarding Right-Side Liquid Glass EXIF Inspector Panel
+// MARK: - Non-Activating Right-Side Liquid Glass EXIF Inspector Panel
 private final class KeyForwardingInspectorPanel: NSPanel {
     var onForwardedKeyDown: ((NSEvent) -> Bool)?
 
-    override var canBecomeKey: Bool { true }
+    // Never steal key-window focus from the photo canvas so Liquid Glass never shifts brightness
+    // or draws an active key-window shadow outline when clicking the EXIF panel.
+    override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
     override func keyDown(with event: NSEvent) {
@@ -49,7 +51,9 @@ final class EXIFInspectorController: NSObject {
         p.appearance = NSAppearance(named: .darkAqua)
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = true
+        // NSGlassEffectView renders its own native squircle depth; disabling legacy NSWindow shadow
+        // prevents macOS WindowServer from drawing a rectangular shadow box behind the rounded corners.
+        p.hasShadow = false
         p.level = .normal
         p.hidesOnDeactivate = true
         p.collectionBehavior = [.fullScreenAuxiliary]
@@ -330,15 +334,20 @@ final class EXIFInspectorController: NSObject {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 12
+        scroll.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.22).cgColor
+        scroll.layer?.borderWidth = 0.5
+        scroll.layer?.borderColor = NSColor(white: 1.0, alpha: 0.08).cgColor
         scroll.documentView = docView
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
             docView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            rowsStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: 2),
+            rowsStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: 6),
             rowsStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -6),
-            rowsStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-            rowsStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor)
+            rowsStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 8),
+            rowsStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -8)
         ])
 
         emptyHintLabel = NSTextField(labelWithString: "")
@@ -375,9 +384,9 @@ final class EXIFInspectorController: NSObject {
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: content.bounds)
-            glass.style = .regular
+            glass.style = .clear
             glass.cornerRadius = 18
-            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.58)
+            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.44)
             glass.contentView = content
             panel.contentView = glass
         } else {
@@ -445,7 +454,7 @@ final class EXIFInspectorController: NSObject {
         valLbl.textColor = NSColor(white: 0.96, alpha: 0.98)
         valLbl.alignment = .right
         valLbl.lineBreakMode = .byTruncatingTail
-        valLbl.isSelectable = true
+        valLbl.isSelectable = false
         valLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let st = NSStackView(views: [keyLbl, valLbl])
@@ -456,7 +465,7 @@ final class EXIFInspectorController: NSObject {
         row.addSubview(st)
 
         NSLayoutConstraint.activate([
-            row.widthAnchor.constraint(equalToConstant: 268),
+            row.widthAnchor.constraint(equalToConstant: 252),
             st.topAnchor.constraint(equalTo: row.topAnchor, constant: 5.5),
             st.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -5.5),
             st.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 4),
@@ -472,7 +481,7 @@ final class EXIFInspectorController: NSObject {
         div.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             div.heightAnchor.constraint(equalToConstant: 0.5),
-            div.widthAnchor.constraint(equalToConstant: 268)
+            div.widthAnchor.constraint(equalToConstant: 252)
         ])
         return div
     }
