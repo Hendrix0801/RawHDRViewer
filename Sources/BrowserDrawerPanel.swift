@@ -577,29 +577,19 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
             photoGridScrollView.bottomAnchor.constraint(equalTo: photoContainer.bottomAnchor)
         ])
 
-        // Native macOS 26/27 Liquid Glass Drawer Surface (Apple G2 continuous squircle, zero black outer rim)
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: content.bounds)
-            glass.style = .regular
-            glass.cornerRadius = 24
-            glass.wantsLayer = true
-            glass.layer?.cornerCurve = .continuous
-            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.36)
-            glass.contentView = content
-            panel.contentView = glass
-        } else {
-            let vfx = NSVisualEffectView(frame: content.bounds)
-            vfx.material = .hudWindow
-            vfx.blendingMode = .behindWindow
-            vfx.state = .active
-            vfx.wantsLayer = true
-            vfx.layer?.cornerRadius = 24
-            vfx.layer?.cornerCurve = .continuous
-            vfx.layer?.masksToBounds = true
-            content.autoresizingMask = [.width, .height]
-            vfx.addSubview(content)
-            panel.contentView = vfx
-        }
+        // Pure flat Apple frosted glass (NSVisualEffectView, state = .active) with G2 continuous squircle:
+        // zero corner bevel dark refraction, 100% identical luminance whether focused or unfocused!
+        let vfx = NSVisualEffectView(frame: content.bounds)
+        vfx.material = .hudWindow
+        vfx.blendingMode = .behindWindow
+        vfx.state = .active
+        vfx.wantsLayer = true
+        vfx.layer?.cornerRadius = 24
+        vfx.layer?.cornerCurve = .continuous
+        vfx.layer?.masksToBounds = true
+        content.autoresizingMask = [.width, .height]
+        vfx.addSubview(content)
+        panel.contentView = vfx
     }
 
     private func applyLockedViewModeUI() {

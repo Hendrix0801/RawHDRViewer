@@ -379,28 +379,18 @@ final class EXIFInspectorController: NSObject {
             emptyHintLabel.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -16)
         ])
 
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: content.bounds)
-            glass.style = .regular
-            glass.cornerRadius = 24
-            glass.wantsLayer = true
-            glass.layer?.cornerCurve = .continuous
-            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.36)
-            glass.contentView = content
-            panel.contentView = glass
-        } else {
-            let vfx = NSVisualEffectView(frame: content.bounds)
-            vfx.material = .hudWindow
-            vfx.blendingMode = .behindWindow
-            vfx.state = .active
-            vfx.wantsLayer = true
-            vfx.layer?.cornerRadius = 24
-            vfx.layer?.cornerCurve = .continuous
-            vfx.layer?.masksToBounds = true
-            content.autoresizingMask = [.width, .height]
-            vfx.addSubview(content)
-            panel.contentView = vfx
-        }
+        // Pure flat Apple frosted glass (NSVisualEffectView, state = .active) matching BrowserDrawerPanel 1:1
+        let vfx = NSVisualEffectView(frame: content.bounds)
+        vfx.material = .hudWindow
+        vfx.blendingMode = .behindWindow
+        vfx.state = .active
+        vfx.wantsLayer = true
+        vfx.layer?.cornerRadius = 24
+        vfx.layer?.cornerCurve = .continuous
+        vfx.layer?.masksToBounds = true
+        content.autoresizingMask = [.width, .height]
+        vfx.addSubview(content)
+        panel.contentView = vfx
     }
 
     private func makeExposurePillView(label: String, value: String) -> NSView {
