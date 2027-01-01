@@ -25,13 +25,15 @@ PREP_PS=$(python3 -c 'import base64; s="New-Item -ItemType Directory -Force -Pat
 ssh "$SSH_HOST" "powershell -NoProfile -EncodedCommand $PREP_PS"
 scp "$EXE_PATH" "${SSH_HOST}:RawHDRBridge/raw-hdr-bridge.exe"
 
-echo "\n4) Starting detached background service on Windows (port $PORT)..."
+echo "\n4) Registering Windows startup Scheduled Task & starting service (port $PORT)..."
 START_PS=$(python3 - "$PHOTO_ROOT" "$PORT" << 'PY'
 import base64, sys
 photo_root, port = sys.argv[1], sys.argv[2]
 script = f'''
+$taskName = "RawHDRBridge"
 $exe = "C:\\Users\\Hendrix\\RawHDRBridge\\raw-hdr-bridge.exe"
 $dir = "C:\\Users\\Hendrix\\RawHDRBridge"
+$args = '--bind 0.0.0.0:{port} --root "{photo_root}"'
 try {{
   if (-not (Get-NetFirewallRule -DisplayName "RawHDRBridge" -ErrorAction SilentlyContinue)) {{
     New-NetFirewallRule -DisplayName "RawHDRBridge" -Direction Inbound -Protocol TCP -LocalPort {port} -Profile Private -Action Allow -ErrorAction Stop | Out-Null
@@ -39,8 +41,14 @@ try {{
 }} catch {{
   Write-Output "FIREWALL_NOTE: non-admin"
 }}
-$cmd = "`"$exe`" --bind 0.0.0.0:{port} --root `"{photo_root}`""
-Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmd; CurrentDirectory = $dir }} | Out-Null
+Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+$action = New-ScheduledTaskAction -Execute $exe -Argument $args -WorkingDirectory $dir
+$triggerBoot = New-ScheduledTaskTrigger -AtStartup
+$triggerLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Hidden
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Highest
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($triggerBoot, $triggerLogon) -Settings $settings -Principal $principal -Description "RawHDRViewer high-speed LAN RAW bridge server" | Out-Null
+Start-ScheduledTask -TaskName $taskName
 Start-Sleep -Seconds 2
 Get-Content "C:\\Users\\Hendrix\\RawHDRBridge\\bridge-config.json"
 '''
