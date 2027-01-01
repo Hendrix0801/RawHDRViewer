@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512" fill="none">
+  <defs>
+    <!-- Signature HDR diagonal light beam: ice-blue -> pure HDR white -> warm sunlit amber -->
+    <linearGradient id="hdrBeam" x1="24%" y1="82%" x2="82%" y2="16%">
+      <stop offset="0%" stop-color="#70C7FF" stop-opacity="0.92"/>
+      <stop offset="52%" stop-color="#F7FCFF" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#FFC75C" stop-opacity="0.96"/>
+    </linearGradient>
+
+    <!-- Upper-right specular solar flare where the beam pierces the viewfinder frame -->
+    <radialGradient id="solarFlare" cx="70%" cy="24%" r="24%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#FFDB8A" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#9ED6FF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Frosted glass vertical viewfinder rim -->
+    <linearGradient id="glassRim" x1="50%" y1="14%" x2="50%" y2="88%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#E0E0E0" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#C2C2C2" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <!-- Optical-contrast top/bottom shave clip matching the live CoreGraphics header mark -->
+    <clipPath id="shavedFrame">
+      <rect x="0" y="14" width="100" height="74"/>
+    </clipPath>
+
+    <!-- Subtle ambient drop shadow for legibility over bright HDR skies -->
+    <filter id="ambientShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+  </defs>
+
+  <g filter="url(#ambientShadow)">
+    <!-- 1) Diagonal HDR light beam -->
+    <polygon points="22,86 44,86 84,12 62,12" fill="url(#hdrBeam)"/>
+
+    <!-- 2) Specular flare glow -->
+    <circle cx="70" cy="24" r="24" fill="url(#solarFlare)"/>
+
+    <!-- 3) Vertical rounded viewfinder frame with subtle top/bottom optical shave -->
+    <rect x="21" y="14" width="58" height="74" rx="16" ry="16" clip-path="url(#shavedFrame)"
+          stroke="url(#glassRim)" stroke-width="11.5" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+</svg>
