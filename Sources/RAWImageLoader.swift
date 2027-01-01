@@ -166,6 +166,97 @@ final class RAWImageLoader: @unchecked Sendable {
         fullPixelCache.removeValue(forKey: url)
     }
 
+    /// Converts a fast (~450 KB) embedded JPEG preview fetched from the Rust LAN Bridge into
+    /// a GPU Metal texture with exact EXIF orientation so portrait photos never flash landscape.
+    func buildRemotePreviewPhoto(
+        cgImage: CGImage,
+        orientation: Int32,
+        originalWidth: Int,
+        originalHeight: Int,
+        virtualURL: URL,
+        isRAW: Bool
+    ) -> LoadedPhoto? {
+        var ci = CIImage(cgImage: cgImage)
+        if orientation != 1 {
+            ci = ci.oriented(forExifOrientation: orientation)
+        }
+        guard let rendered = try? renderCIImageToTexture(ci, generateMipmaps: false, measurePeak: false) else {
+            return nil
+        }
+        var dispW = originalWidth > 0 ? originalWidth : rendered.width
+        var dispH = originalHeight > 0 ? originalHeight : rendered.height
+        if originalWidth > 0 && originalHeight > 0 {
+            let needsSwap = (orientation == 5 || orientation == 6 || orientation == 7 || orientation == 8)
+            if needsSwap && dispW > dispH {
+                swap(&dispW, &dispH)
+            }
+        }
+        return LoadedPhoto(
+            url: virtualURL,
+            texture: rendered.texture,
+            pixelWidth: dispW,
+            pixelHeight: dispH,
+            isPreview: true,
+            isFullPixel: false,
+            isRAW: isRAW,
+            peakLinearLuminance: 1.0,
+            targetContentHeadroom: 1.0,
+            cameraModel: nil,
+            decodeMilliseconds: 0
+        )
+    }
+
+    /// Decodes a locally cached remote RAW file on M4 NVMe using Apple's full CIRAWFilter XDR HDR pipeline,
+    /// presenting the resulting LoadedPhoto under its virtual bridge URL so the canvas upgrades smoothly.
+    func loadCachedRemotePhoto(
+        localFileURL: URL,
+        virtualURL: URL,
+        onPreview: @escaping @Sendable (LoadedPhoto) -> Void,
+        onFullPixel: @escaping @Sendable (Result<LoadedPhoto, Error>) -> Void
+    ) {
+        loadPhoto(
+            url: localFileURL,
+            neighborToKeep: nil,
+            onPreview: { p in
+                let mapped = LoadedPhoto(
+                    url: virtualURL,
+                    texture: p.texture,
+                    pixelWidth: p.pixelWidth,
+                    pixelHeight: p.pixelHeight,
+                    isPreview: p.isPreview,
+                    isFullPixel: p.isFullPixel,
+                    isRAW: p.isRAW,
+                    peakLinearLuminance: p.peakLinearLuminance,
+                    targetContentHeadroom: p.targetContentHeadroom,
+                    cameraModel: p.cameraModel,
+                    decodeMilliseconds: p.decodeMilliseconds
+                )
+                onPreview(mapped)
+            },
+            onFullPixel: { res in
+                switch res {
+                case .success(let p):
+                    let mapped = LoadedPhoto(
+                        url: virtualURL,
+                        texture: p.texture,
+                        pixelWidth: p.pixelWidth,
+                        pixelHeight: p.pixelHeight,
+                        isPreview: p.isPreview,
+                        isFullPixel: p.isFullPixel,
+                        isRAW: p.isRAW,
+                        peakLinearLuminance: p.peakLinearLuminance,
+                        targetContentHeadroom: p.targetContentHeadroom,
+                        cameraModel: p.cameraModel,
+                        decodeMilliseconds: p.decodeMilliseconds
+                    )
+                    onFullPixel(.success(mapped))
+                case .failure(let err):
+                    onFullPixel(.failure(err))
+                }
+            }
+        )
+    }
+
     func cancelPrefetch() {
         lock.lock()
         defer { lock.unlock() }

@@ -140,6 +140,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastNavDirection: Int = 1
     private var activeScopedFolderURL: URL?
 
+    // Remote Rust LAN Bridge state (Windows / Linux companion server + 2 GB local NVMe LRU cache)
+    private let sharedRemoteCache = RemoteRAWCache()
+    private var bridgeClients: [String: RemoteBridgeClient] = [:]
+    private var activeBridgeClient: RemoteBridgeClient?
+    private var bridgeFolderIDByURL: [URL: String] = [:]
+    private var bridgePhotosByURL: [URL: BridgePhotoDTO] = [:]
+    private var remoteHDRUpgradeWorkItem: DispatchWorkItem?
+
     // Empty-state view (removed completely once a photo loads so CAMetalLayer has zero subviews)
     private var emptyOverlayView: NSView?
     private var emptySDCardButton: NSButton?
@@ -1035,6 +1043,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.currentIndex = idx
             self.openPhotoAtCurrentIndex(syncDrawerList: false)
         }
+        browserDrawer.onResolveRemoteMeta = { [weak self] url in
+            guard let dto = self?.bridgePhotosByURL[url] else { return nil }
+            let sizeMB = Double(dto.sizeBytes) / (1024.0 * 1024.0)
+            return sizeMB >= 0.1
+                ? String(format: "%@ · %.1f MB", dto.ext.uppercased(), sizeMB)
+                : dto.ext.uppercased()
+        }
+        browserDrawer.onCachedRemoteThumbnail = { [weak self] url in
+            guard let self = self,
+                  let dto = self.bridgePhotosByURL[url],
+                  let client = self.activeBridgeClient else { return nil }
+            return client.cachedThumbnail(photoID: dto.id)
+        }
+        browserDrawer.onLoadRemoteThumbnail = { [weak self] url, completion in
+            guard let self = self,
+                  let dto = self.bridgePhotosByURL[url],
+                  let client = self.activeBridgeClient else {
+                Task { @MainActor in completion(nil) }
+                return
+            }
+            client.fetchThumbnail(photoID: dto.id, completion: completion)
+        }
         browserDrawer.onForwardedKeyEvent = { [weak self] event in
             guard let self = self else { return false }
             let isCmd = event.modifierFlags.contains(.command)
@@ -1085,13 +1115,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func bridgeMediaSources() -> [MediaSource] {
+        let configs = BridgeConfigStore.loadServers()
+        return configs.map { cfg in
+            if bridgeClients[cfg.id]?.config != cfg {
+                bridgeClients[cfg.id] = RemoteBridgeClient(config: cfg, rawCache: sharedRemoteCache)
+            }
+            let rootURL = URL(string: cfg.baseURL) ?? URL(fileURLWithPath: "/")
+            return MediaSource(
+                id: "bridge:\(cfg.id)",
+                displayName: cfg.name,
+                browseRootURL: rootURL,
+                kind: .remoteBridge(config: cfg)
+            )
+        }
+    }
+
     private func refreshMediaSources(autoSelectSDIfNoneActive: Bool) {
         let sdSources = sdManager.detectMountedCameraVolumes()
-        allSources = sdSources + customLocalSources
+        let bridgeSources = bridgeMediaSources()
+        allSources = sdSources + bridgeSources + customLocalSources
 
-        // Update quick SD card / external drive button on the empty welcome screen
+        // Update quick SD card / external drive / LAN bridge button on the empty welcome screen
         if let sdBtn = emptySDCardButton {
-            if let firstVol = sdSources.first {
+            if let firstVol = (sdSources + bridgeSources).first {
                 sdBtn.title = firstVol.quickButtonTitle
                 sdBtn.isHidden = false
             } else {
@@ -1114,6 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let currentFileDisappeared: Bool = {
             guard let url = currentPhotoURL else { return false }
+            if url.scheme == "rawhdr-bridge" { return false }
             return !FileManager.default.fileExists(atPath: url.path)
         }()
 
@@ -1148,6 +1196,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func scanAndDisplayFolders(for source: MediaSource, newestFirst: Bool, autoOpenFirst: Bool) {
         let targetSourceID = source.id
         browserDrawer.setScanningState()
+
+        if case .remoteBridge(let cfg) = source.kind {
+            let client = bridgeClients[cfg.id] ?? RemoteBridgeClient(config: cfg, rawCache: sharedRemoteCache)
+            bridgeClients[cfg.id] = client
+            activeBridgeClient = client
+
+            Task {
+                do {
+                    let remoteFolders = try await client.fetchFolders(newestFirst: newestFirst)
+                    await MainActor.run {
+                        guard self.activeSource?.id == targetSourceID else { return }
+                        var items: [PhotoFolderItem] = []
+                        var idMap: [URL: String] = [:]
+                        for rf in remoteFolders {
+                            let vURL = RemoteBridgeClient.virtualFolderURL(serverID: cfg.id, folderID: rf.id)
+                            idMap[vURL] = rf.id
+                            items.append(PhotoFolderItem(
+                                url: vURL,
+                                rawFolderName: rf.rawFolderName,
+                                displayTitle: rf.displayTitle,
+                                subtitle: rf.subtitle,
+                                photoCount: rf.photoCount,
+                                sortKey: rf.sortKey,
+                                modificationDate: Date(timeIntervalSince1970: TimeInterval(rf.modifiedUnix))
+                            ))
+                        }
+                        self.bridgeFolderIDByURL = idMap
+                        self.activeFolders = items
+                        self.browserDrawer.updateFolders(items, activeURL: self.activeFolderURL)
+                        if autoOpenFirst, let firstFolder = items.first {
+                            self.openFolderItem(firstFolder)
+                        }
+                    }
+                } catch {
+                    await MainActor.run {
+                        guard self.activeSource?.id == targetSourceID else { return }
+                        self.activeFolders = []
+                        self.browserDrawer.updateFolders([], activeURL: nil)
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "无法连接局域网服务「\(cfg.name)」"
+                        alert.informativeText = "\(cfg.baseURL)\n\(error.localizedDescription)\n\n请确认 Windows / Linux 主机已开机且 raw-hdr-bridge 正在运行。"
+                        alert.beginSheetModal(for: self.window)
+                    }
+                }
+            }
+            return
+        }
+
+        activeBridgeClient = nil
+        bridgeFolderIDByURL = [:]
+        bridgePhotosByURL = [:]
+
         sdManager.scanFolders(in: source.browseRootURL, newestFirst: newestFirst) { [weak self] folders in
             Task { @MainActor in
                 guard let self = self, self.activeSource?.id == targetSourceID else { return }
@@ -1164,6 +1265,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openFolderItem(_ folder: PhotoFolderItem) {
         activeFolderURL = folder.url
         browserDrawer.updateFolders(activeFolders, activeURL: folder.url)
+
+        if let folderID = bridgeFolderIDByURL[folder.url], let client = activeBridgeClient {
+            let serverID = client.config.id
+            let targetFolderURL = folder.url
+            Task {
+                do {
+                    let remotePhotos = try await client.fetchPhotos(folderID: folderID)
+                    await MainActor.run {
+                        guard self.activeFolderURL == targetFolderURL else { return }
+                        var urls: [URL] = []
+                        var map: [URL: BridgePhotoDTO] = [:]
+                        for rp in remotePhotos {
+                            let vURL = RemoteBridgeClient.virtualPhotoURL(serverID: serverID, photo: rp)
+                            urls.append(vURL)
+                            map[vURL] = rp
+                        }
+                        self.bridgePhotosByURL = map
+                        self.photoURLs = urls
+                        self.currentIndex = 0
+                        self.lastNavDirection = 1
+                        self.browserDrawer.updatePhotos(urls, activeIndex: 0, folderChanged: true)
+                        if !urls.isEmpty {
+                            self.openPhotoAtCurrentIndex(syncDrawerList: false)
+                        }
+                    }
+                } catch {
+                    await MainActor.run {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "无法读取远程目录照片"
+                        alert.informativeText = error.localizedDescription
+                        alert.beginSheetModal(for: self.window)
+                    }
+                }
+            }
+            return
+        }
 
         let scanned = RAWImageLoader.scanFolderForPhotos(folderURL: folder.url)
         guard !scanned.urls.isEmpty else { return }
@@ -1366,21 +1504,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openFirstSDCardAction(_ sender: Any?) {
         let sdSources = sdManager.detectMountedCameraVolumes()
-        guard let firstVol = sdSources.first else {
+        let bridgeSources = bridgeMediaSources()
+        let candidates = sdSources + bridgeSources
+        guard let firstVol = candidates.first else {
             let alert = NSAlert()
             alert.alertStyle = .informational
-            alert.messageText = "未检测到外接 SD 卡或移动硬盘"
-            alert.informativeText = "请先插入相机 SD 卡（索尼 / 尼康 / 富士 / 佳能等）或移动硬盘，程序会自动识别。"
+            alert.messageText = "未检测到外接 SD 卡、移动硬盘或局域网极速桥"
+            alert.informativeText = "请插入相机 SD 卡 / 移动硬盘，或通过菜单「文件 → 连接局域网 Rust 服务 (⌘⇧L)」添加 Windows / Linux 极速桥。"
             alert.beginSheetModal(for: window)
             return
         }
         // Immediate tactile animation: fade out welcome screen + glide Liquid Glass drawer in from left!
         dismissEmptyStateOverlayAnimated()
-        allSources = sdSources + customLocalSources
+        allSources = sdSources + bridgeSources + customLocalSources
         selectMediaSource(firstVol, openFirstFolder: true)
         if !browserDrawer.isVisible {
             browserDrawer.show(attachedTo: window, animated: true)
             updateSidebarButtonTint()
+        }
+    }
+
+    @objc private func connectBridgeServerAction(_ sender: Any?) {
+        let existing = BridgeConfigStore.loadServers().first
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "连接局域网 Rust 极速桥服务"
+        alert.informativeText = "输入部署在 Windows 或 Linux 上的 raw-hdr-bridge 地址与 Bearer Token，彻底绕开 SMB 慢速瓶颈。"
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 96))
+
+        let nameField = NSTextField(frame: NSRect(x: 78, y: 66, width: 256, height: 24))
+        nameField.placeholderString = "例如：Hendrix-Win"
+        nameField.stringValue = existing?.name ?? "Hendrix-Win"
+
+        let urlField = NSTextField(frame: NSRect(x: 78, y: 34, width: 256, height: 24))
+        urlField.placeholderString = "http://192.168.1.22:19470"
+        urlField.stringValue = existing?.baseURL ?? "http://192.168.1.22:19470"
+
+        let tokenField = NSTextField(frame: NSRect(x: 78, y: 2, width: 256, height: 24))
+        tokenField.placeholderString = "bridge-config.json 中的 token"
+        tokenField.stringValue = existing?.token ?? ""
+
+        for (y, title) in [(69, "名称："), (37, "地址："), (5, "Token：")] {
+            let lbl = NSTextField(labelWithString: title)
+            lbl.frame = NSRect(x: 0, y: y, width: 72, height: 18)
+            lbl.alignment = .right
+            container.addSubview(lbl)
+        }
+        container.addSubview(nameField)
+        container.addSubview(urlField)
+        container.addSubview(tokenField)
+
+        alert.accessoryView = container
+        alert.addButton(withTitle: "测试并连接")
+        alert.addButton(withTitle: "取消")
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self = self, response == .alertFirstButtonReturn else { return }
+            let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            var baseURL = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !baseURL.hasPrefix("http://") && !baseURL.hasPrefix("https://") {
+                baseURL = "http://\(baseURL)"
+            }
+            guard !baseURL.isEmpty, !token.isEmpty else { return }
+
+            let cfg = BridgeServerConfig(
+                id: existing?.id ?? "lan-primary",
+                name: name.isEmpty ? "LAN Bridge" : name,
+                baseURL: baseURL,
+                token: token
+            )
+            let testClient = RemoteBridgeClient(config: cfg, rawCache: self.sharedRemoteCache)
+            Task {
+                do {
+                    let info = try await testClient.fetchInfo()
+                    await MainActor.run {
+                        var saved = BridgeConfigStore.loadServers().filter { $0.id != cfg.id }
+                        var updatedCfg = cfg
+                        if name.isEmpty { updatedCfg.name = info.hostName }
+                        saved.insert(updatedCfg, at: 0)
+                        BridgeConfigStore.saveServers(saved)
+
+                        self.dismissEmptyStateOverlayAnimated()
+                        self.refreshMediaSources(autoSelectSDIfNoneActive: false)
+                        if let bridgeSrc = self.allSources.first(where: { $0.id == "bridge:\(updatedCfg.id)" }) {
+                            self.selectMediaSource(bridgeSrc, openFirstFolder: true)
+                            if !self.browserDrawer.isVisible {
+                                self.browserDrawer.show(attachedTo: self.window, animated: true)
+                                self.updateSidebarButtonTint()
+                            }
+                        }
+                    }
+                } catch {
+                    await MainActor.run {
+                        let errAlert = NSAlert()
+                        errAlert.alertStyle = .warning
+                        errAlert.messageText = "连接测试失败"
+                        errAlert.informativeText = error.localizedDescription
+                        errAlert.beginSheetModal(for: self.window)
+                    }
+                }
+            }
         }
     }
 
@@ -1517,6 +1742,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openPhotoAtCurrentIndex(syncDrawerList: Bool) {
         guard let url = currentPhotoURL else { return }
+
+        // Remote Rust LAN Bridge path:
+        // 1) Local 2 GB NVMe LRU cache HIT -> instant 0ms Apple CIRAWFilter 1600-nit HDR!
+        // 2) Cache MISS -> instant ~0.12s embedded JPEG preview + 0.28s pause-to-HDR RAW stream!
+        if url.scheme == "rawhdr-bridge" {
+            remoteHDRUpgradeWorkItem?.cancel()
+            remoteHDRUpgradeWorkItem = nil
+            activeBridgeClient?.cancelActivePhotoTransfers()
+
+            guard let dto = bridgePhotosByURL[url], let client = activeBridgeClient else { return }
+            if syncDrawerList {
+                browserDrawer.updateActivePhotoIndex(currentIndex)
+            }
+            window.title = photoURLs.count > 1
+                ? "\(dto.name) (\(currentIndex + 1)/\(photoURLs.count))"
+                : dto.name
+            window.makeFirstResponder(canvasView)
+
+            if let cachedLocal = client.rawCache.existingCachedFile(serverID: client.config.id, photo: dto) {
+                loader.loadCachedRemotePhoto(
+                    localFileURL: cachedLocal,
+                    virtualURL: url,
+                    onPreview: { [weak self] previewPhoto in
+                        Task { @MainActor in
+                            guard self?.currentPhotoURL == url else { return }
+                            self?.canvasView.displayLoadedPhoto(previewPhoto, preserveCameraIfSameURL: false)
+                        }
+                    },
+                    onFullPixel: { [weak self] res in
+                        Task { @MainActor in
+                            guard let self = self, self.currentPhotoURL == url else { return }
+                            if case .success(let full) = res {
+                                self.canvasView.displayLoadedPhoto(full, preserveCameraIfSameURL: true)
+                            }
+                        }
+                    }
+                )
+                return
+            }
+
+            // Stage 1: Instant ~450 KB embedded camera preview (~0.12s over dorm Wi-Fi!)
+            let rawLoader = self.loader!
+            client.fetchPreview(photoID: dto.id) { [weak self] res in
+                if case .success(let payload) = res {
+                    let previewPhoto = rawLoader.buildRemotePreviewPhoto(
+                        cgImage: payload.cgImage,
+                        orientation: payload.orientation,
+                        originalWidth: payload.originalWidth,
+                        originalHeight: payload.originalHeight,
+                        virtualURL: url,
+                        isRAW: dto.isRaw
+                    )
+                    Task { @MainActor in
+                        guard let self = self, self.currentPhotoURL == url, let previewPhoto = previewPhoto else { return }
+                        self.canvasView.displayLoadedPhoto(previewPhoto, preserveCameraIfSameURL: false)
+                    }
+                }
+            }
+
+            // Stage 2: 0.28s pause-to-HDR debounce so rapid flipping NEVER clogs dorm Wi-Fi!
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.currentPhotoURL == url else { return }
+                client.downloadRawToCache(photo: dto) { [weak self] res in
+                    if case .success(let localCachedURL) = res {
+                        Task { @MainActor in
+                            guard let self = self, self.currentPhotoURL == url else { return }
+                            self.loader.loadCachedRemotePhoto(
+                                localFileURL: localCachedURL,
+                                virtualURL: url,
+                                onPreview: { _ in },
+                                onFullPixel: { decodeRes in
+                                    Task { @MainActor in
+                                        guard self.currentPhotoURL == url else { return }
+                                        if case .success(let hdrPhoto) = decodeRes {
+                                            self.canvasView.displayLoadedPhoto(hdrPhoto, preserveCameraIfSameURL: true)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            remoteHDRUpgradeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+            return
+        }
+
         guard FileManager.default.fileExists(atPath: url.path) else {
             refreshMediaSources(autoSelectSDIfNoneActive: false)
             return
@@ -1597,20 +1910,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-        NSWorkspace.shared.open([url], withApplicationAt: psAppURL, configuration: config) { [weak self] _, error in
-            if let error = error {
-                Task { @MainActor in
-                    guard let self = self else { return }
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = "无法通过 Photoshop 打开该文件"
-                    alert.informativeText = error.localizedDescription
-                    alert.beginSheetModal(for: self.window)
+        let launchPhotoshop: @MainActor (URL) -> Void = { [weak self] localURL in
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.open([localURL], withApplicationAt: psAppURL, configuration: config) { [weak self] _, error in
+                if let error = error {
+                    Task { @MainActor in
+                        guard let self = self else { return }
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "无法通过 Photoshop 打开该文件"
+                        alert.informativeText = error.localizedDescription
+                        alert.beginSheetModal(for: self.window)
+                    }
                 }
             }
         }
+
+        if url.scheme == "rawhdr-bridge" {
+            guard let dto = bridgePhotosByURL[url], let client = activeBridgeClient else { return }
+            if let cached = client.rawCache.existingCachedFile(serverID: client.config.id, photo: dto) {
+                launchPhotoshop(cached)
+            } else {
+                client.downloadRawToCache(photo: dto) { res in
+                    Task { @MainActor in
+                        switch res {
+                        case .success(let localCached):
+                            launchPhotoshop(localCached)
+                        case .failure(let error):
+                            let alert = NSAlert()
+                            alert.alertStyle = .warning
+                            alert.messageText = "下载远程 RAW 失败"
+                            alert.informativeText = error.localizedDescription
+                            alert.beginSheetModal(for: self.window)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        launchPhotoshop(url)
     }
 
     // MARK: - Controls & Menu Actions
@@ -1674,6 +2014,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenu.addItem(withTitle: "返回首页", action: #selector(returnToHomeAction(_:)), keyEquivalent: "H")
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "读取已挂载的 SD 卡或移动硬盘", action: #selector(openFirstSDCardAction(_:)), keyEquivalent: "d")
+        let bridgeItem = NSMenuItem(title: "连接局域网 Rust 极速桥…", action: #selector(connectBridgeServerAction(_:)), keyEquivalent: "L")
+        bridgeItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(bridgeItem)
         fileMenu.addItem(withTitle: "打开照片或文件夹…", action: #selector(openDocument(_:)), keyEquivalent: "o")
         let openFolderItem = NSMenuItem(title: "打开 RAW 文件夹…", action: #selector(openFolderAction(_:)), keyEquivalent: "O")
         openFolderItem.keyEquivalentModifierMask = [.command, .shift]

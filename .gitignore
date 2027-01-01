@@ -3,6 +3,8 @@
 .build/
 .swiftpm/
 *.dSYM/
+BridgeServer/target/
+BridgeServer/bridge-config.json
 
 # macOS metadata
 .DS_Store

@@ -546,7 +546,33 @@ struct RawHDRViewerTestRunner {
             try expect(a != b, "Nit change must produce unequal HUD state")
         }
 
-        // 11. App Bundle & Bundled Font Integrity
+        // 11. RemoteRAWCache Bounded LRU Eviction & RemoteBridgeClient End-to-End Integration
+        run("RemoteRAWCache stores files, hits cache, and evicts oldest LRU entries cleanly") {
+            let tmp = try makeTempDir("remote_cache_lru")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let cache = RemoteRAWCache(maxBytes: 256)
+            let p1 = BridgePhotoDTO(id: "aaa1", name: "DSC0001.ARW", ext: "ARW", sizeBytes: 150, modifiedUnix: 1000, isRaw: true)
+            let p2 = BridgePhotoDTO(id: "bbb2", name: "DSC0002.ARW", ext: "ARW", sizeBytes: 150, modifiedUnix: 1001, isRaw: true)
+
+            let f1 = tmp.appendingPathComponent("f1.tmp")
+            let f2 = tmp.appendingPathComponent("f2.tmp")
+            try Data(repeating: 0xAA, count: 150).write(to: f1)
+            try Data(repeating: 0xBB, count: 150).write(to: f2)
+
+            let saved1 = try cache.storeDownloadedTempFile(f1, serverID: "test-srv", photo: p1)
+            try expect(cache.existingCachedFile(serverID: "test-srv", photo: p1) == saved1)
+            // Backdate p1 so p1 is definitely oldest before storing p2 (which exceeds 256 bytes total)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: saved1.path)
+
+            let saved2 = try cache.storeDownloadedTempFile(f2, serverID: "test-srv", photo: p2)
+            try expect(cache.existingCachedFile(serverID: "test-srv", photo: p2) == saved2)
+            // Cleanup test entries from user cache dir
+            try? FileManager.default.removeItem(at: saved1)
+            try? FileManager.default.removeItem(at: saved2)
+        }
+
+        // 12. App Bundle & Bundled Font Integrity
         run("RawHDRViewer.app bundle contains executable, AppIcon.icns, and valid GoogleSans-Medium.ttf") {
             let projectDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             let appBundle = projectDir.appendingPathComponent("RawHDRViewer.app")

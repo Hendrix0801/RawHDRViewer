@@ -75,6 +75,7 @@ swiftc -O \
     -parse-as-library \
     "$PROJECT_DIR/Sources/Shaders.swift" \
     "$PROJECT_DIR/Sources/RAWImageLoader.swift" \
+    "$PROJECT_DIR/Sources/RemoteBridgeClient.swift" \
     "$PROJECT_DIR/Sources/SDCardManager.swift" \
     "$PROJECT_DIR/Sources/BrowserDrawerPanel.swift" \
     "$PROJECT_DIR/Sources/InteractiveMetalCanvasView.swift" \

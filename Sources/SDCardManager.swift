@@ -7,25 +7,26 @@ struct MediaSource: Hashable, Sendable {
         case sdCard(volumeURL: URL)
         case externalDrive(volumeURL: URL)
         case networkShare(volumeURL: URL)
+        case remoteBridge(config: BridgeServerConfig)
         case localFolder
     }
 
     let id: String
     let displayName: String
-    let browseRootURL: URL   // e.g. /Volumes/SONY A7M2/DCIM, /Volumes/MyPhotoSSD, /Volumes/192.168.1.22, or local folder
+    let browseRootURL: URL   // e.g. /Volumes/SONY A7M2/DCIM, /Volumes/MyPhotoSSD, bridge URL, or local folder
     let kind: Kind
 
     var isRemovableVolume: Bool {
         switch kind {
         case .sdCard, .externalDrive, .networkShare: return true
-        case .localFolder: return false
+        case .remoteBridge, .localFolder: return false
         }
     }
 
     var ejectVolumeURL: URL? {
         switch kind {
         case .sdCard(let vol), .externalDrive(let vol), .networkShare(let vol): return vol
-        case .localFolder: return nil
+        case .remoteBridge, .localFolder: return nil
         }
     }
 
@@ -34,6 +35,7 @@ struct MediaSource: Hashable, Sendable {
         case .sdCard: return "SD 卡 · "
         case .externalDrive: return "硬盘 · "
         case .networkShare: return "局域网 · "
+        case .remoteBridge: return "极速桥 · "
         case .localFolder: return "目录 · "
         }
     }
@@ -43,6 +45,7 @@ struct MediaSource: Hashable, Sendable {
         case .sdCard: return "读取 SD 卡：\(displayName)"
         case .externalDrive: return "读取移动硬盘：\(displayName)"
         case .networkShare: return "读取局域网：\(displayName)"
+        case .remoteBridge: return "连接极速桥：\(displayName)"
         case .localFolder: return "打开目录：\(displayName)"
         }
     }

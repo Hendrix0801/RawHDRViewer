@@ -154,6 +154,9 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
     var onSelectFolder: ((PhotoFolderItem) -> Void)?
     var onSelectPhotoIndex: ((Int) -> Void)?
     var onForwardedKeyEvent: ((NSEvent) -> Bool)?
+    var onResolveRemoteMeta: ((URL) -> String?)?
+    var onCachedRemoteThumbnail: ((URL) -> NSImage?)?
+    var onLoadRemoteThumbnail: ((URL, @escaping @MainActor @Sendable (NSImage?) -> Void) -> Void)?
 
     private static let folderTableID = NSUserInterfaceItemIdentifier("FolderTable")
     private static let photoListTableID = NSUserInterfaceItemIdentifier("PhotoListTable")
@@ -693,17 +696,30 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
                let nameLbl = cell.viewWithTag(2) as? NSTextField,
                let metaLbl = cell.viewWithTag(3) as? NSTextField {
                 nameLbl.stringValue = url.lastPathComponent
-                let sizeBytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                let sizeMB = Double(sizeBytes) / (1024.0 * 1024.0)
-                metaLbl.stringValue = sizeMB >= 0.1
-                    ? String(format: "%@ · %.1f MB", url.pathExtension.uppercased(), sizeMB)
-                    : url.pathExtension.uppercased()
-                iv.image = thumbLoader.cachedThumbnail(for: url)
-                cell.objectValue = url
-                if iv.image == nil {
-                    thumbLoader.loadThumbnail(for: url, maxPixelSize: 160) { [weak cell, weak iv] loadedURL, img in
-                        if let currentURL = cell?.objectValue as? URL, currentURL == loadedURL {
-                            iv?.image = img
+                if url.scheme == "rawhdr-bridge" {
+                    metaLbl.stringValue = onResolveRemoteMeta?(url) ?? url.pathExtension.uppercased()
+                    iv.image = onCachedRemoteThumbnail?(url)
+                    cell.objectValue = url
+                    if iv.image == nil {
+                        onLoadRemoteThumbnail?(url) { [weak cell, weak iv] img in
+                            if let currentURL = cell?.objectValue as? URL, currentURL == url {
+                                iv?.image = img
+                            }
+                        }
+                    }
+                } else {
+                    let sizeBytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    let sizeMB = Double(sizeBytes) / (1024.0 * 1024.0)
+                    metaLbl.stringValue = sizeMB >= 0.1
+                        ? String(format: "%@ · %.1f MB", url.pathExtension.uppercased(), sizeMB)
+                        : url.pathExtension.uppercased()
+                    iv.image = thumbLoader.cachedThumbnail(for: url)
+                    cell.objectValue = url
+                    if iv.image == nil {
+                        thumbLoader.loadThumbnail(for: url, maxPixelSize: 160) { [weak cell, weak iv] loadedURL, img in
+                            if let currentURL = cell?.objectValue as? URL, currentURL == loadedURL {
+                                iv?.image = img
+                            }
                         }
                     }
                 }
@@ -830,11 +846,21 @@ final class BrowserDrawerController: NSObject, NSTableViewDataSource, NSTableVie
     func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
         let item = collectionView.makeItem(withIdentifier: PhotoGridItem.identifier, for: indexPath) as! PhotoGridItem
         let url = photos[indexPath.item]
-        let cached = thumbLoader.cachedThumbnail(for: url)
-        item.configure(url: url, thumbnail: cached, isSelectedItem: indexPath.item == activePhotoIndex)
-        if cached == nil {
-            thumbLoader.loadThumbnail(for: url, maxPixelSize: 280) { [weak item] loadedURL, img in
-                item?.updateThumbnailIfMatching(url: loadedURL, image: img)
+        if url.scheme == "rawhdr-bridge" {
+            let cached = onCachedRemoteThumbnail?(url)
+            item.configure(url: url, thumbnail: cached, isSelectedItem: indexPath.item == activePhotoIndex)
+            if cached == nil {
+                onLoadRemoteThumbnail?(url) { [weak item] img in
+                    item?.updateThumbnailIfMatching(url: url, image: img)
+                }
+            }
+        } else {
+            let cached = thumbLoader.cachedThumbnail(for: url)
+            item.configure(url: url, thumbnail: cached, isSelectedItem: indexPath.item == activePhotoIndex)
+            if cached == nil {
+                thumbLoader.loadThumbnail(for: url, maxPixelSize: 280) { [weak item] loadedURL, img in
+                    item?.updateThumbnailIfMatching(url: loadedURL, image: img)
+                }
             }
         }
         return item

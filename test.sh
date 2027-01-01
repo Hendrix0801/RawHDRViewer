@@ -17,6 +17,7 @@ swiftc -Onone \
     -parse-as-library \
     "$PROJECT_DIR/Sources/Shaders.swift" \
     "$PROJECT_DIR/Sources/RAWImageLoader.swift" \
+    "$PROJECT_DIR/Sources/RemoteBridgeClient.swift" \
     "$PROJECT_DIR/Sources/SDCardManager.swift" \
     "$PROJECT_DIR/Sources/BrowserDrawerPanel.swift" \
     "$PROJECT_DIR/Sources/InteractiveMetalCanvasView.swift" \
@@ -31,5 +32,10 @@ swiftc -Onone \
     -framework UniformTypeIdentifiers \
     -o "$TMP_BIN"
 
-echo "\n4) Executing test suite..."
+echo "\n4) Executing Swift test suite..."
 (cd "$PROJECT_DIR" && "$TMP_BIN")
+
+if [[ -f "$PROJECT_DIR/BridgeServer/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+    echo "\n5) Executing Rust BridgeServer unit tests..."
+    (cd "$PROJECT_DIR/BridgeServer" && cargo test)
+fi
