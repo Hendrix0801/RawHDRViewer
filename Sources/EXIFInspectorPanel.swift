@@ -73,8 +73,8 @@ final class EXIFInspectorController: NSObject {
         let sideInset: CGFloat = 12.0
         let bottomInset: CGFloat = 12.0
         let maxHeight = max(260.0, winFrame.height - topOffset - bottomInset)
-        // Compact card height capped nicely so it feels airy, expanding cleanly when window shrinks
-        let h = min(maxHeight, 520.0)
+        // Compact card height capped nicely so all EXIF rows fit cleanly without scrolling
+        let h = min(maxHeight, 572.0)
         let y = round(winFrame.maxY - topOffset - h)
 
         return NSRect(
@@ -228,7 +228,13 @@ final class EXIFInspectorController: NSObject {
 
     // MARK: - Build Native Liquid Glass Inspector UI
     private func buildUI() {
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: 520))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: 572))
+        content.wantsLayer = true
+        // Keep a subtle, consistent dark studio veil inside the Liquid Glass so losing key-window
+        // focus never turns the EXIF text washed-out over bright 1600-nit HDR highlights!
+        content.layer?.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 0.42).cgColor
+        content.layer?.cornerRadius = 18
+        content.layer?.masksToBounds = true
 
         // 1) Top Title Bar
         let titleIcon = NSImageView(image: NSImage(systemSymbolName: "camera.aperture", accessibilityDescription: nil)!)
@@ -375,9 +381,9 @@ final class EXIFInspectorController: NSObject {
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: content.bounds)
-            glass.style = .clear
+            glass.style = .regular
             glass.cornerRadius = 18
-            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.44)
+            glass.tintColor = NSColor(calibratedWhite: 0.05, alpha: 0.50)
             glass.contentView = content
             panel.contentView = glass
         } else {
